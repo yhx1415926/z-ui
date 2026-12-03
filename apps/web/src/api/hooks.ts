@@ -91,6 +91,8 @@ export interface TxFilters {
   hidden?: '1';
   /** '1': include stock-trade cash legs. */
   trades?: '1';
+  /** '1': each row carries its account's balance right after it. */
+  balance?: '1';
   page?: number;
   pageSize?: number;
 }

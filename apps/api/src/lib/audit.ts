@@ -25,7 +25,8 @@ export type AuditAction =
   | 'config.save'
   | 'token.create'
   | 'token.revoke'
-  | 'import.commit';
+  | 'import.commit'
+  | 'import.uncommit';
 
 export async function audit(
   c: Context<AppBindings>,

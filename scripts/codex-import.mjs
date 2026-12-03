@@ -13,7 +13,8 @@
  *   CF_ACCESS_CLIENT_SECRET=…       #   allowed by a "Service Auth" policy on /api/agent/
  *   ZUI_POLL_MAX_SEC=60             # optional: slowest polling when idle (each poll = 1 Worker request)
  *   CODEX_MODEL=                    # optional, e.g. gpt-5.5; default = your Codex config
- *   CODEX_TIMEOUT_MIN=10            # optional
+ *   CODEX_TIMEOUT_MIN=10            # optional: per round
+ *   CODEX_IMAGES_PER_RUN=6          # optional: screenshots per Codex run (a long batch goes in rounds)
  *
  * Safety: Codex runs read-only, without network, in an empty temp folder holding only the
  * images, and it never sees the token (it is removed from Codex's environment). It only
@@ -34,6 +35,7 @@ const BASE = (process.env.ZUI_URL || 'http://localhost:8787').replace(/\/$/, '')
 const TOKEN = process.env.ZUI_IMPORT_TOKEN || '';
 const MODEL = process.env.CODEX_MODEL || '';
 const TIMEOUT_MS = Math.max(1, Number(process.env.CODEX_TIMEOUT_MIN) || 10) * 60_000;
+const PER_ROUND = Math.max(1, Math.min(20, Number(process.env.CODEX_IMAGES_PER_RUN) || 6));
 const ONCE = process.argv.includes('--once');
 const CF_ID = process.env.CF_ACCESS_CLIENT_ID || '';
 const CF_SECRET = process.env.CF_ACCESS_CLIENT_SECRET || '';
@@ -50,7 +52,76 @@ if (!TOKEN.startsWith('zui_')) {
   process.exit(1);
 }
 
-const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
+// ------------------------------------------------------------------ terminal progress
+
+const TTY = process.stdout.isTTY;
+const CLEAR = '\r\x1b[2K';
+const spin = { timer: null, label: '', t0: 0, round: '' };
+const elapsed = (t0) => {
+  const s = Math.round((Date.now() - t0) / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+/** A spinner with a timer on the last line (only in a terminal); log lines print above it. */
+function spinner(label) {
+  spin.label = label;
+  if (!TTY || spin.timer) return;
+  spin.t0 = Date.now();
+  let i = 0;
+  spin.timer = setInterval(() => process.stdout.write(`${CLEAR}  ${'⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[i++ % 10]} ${spin.round}${spin.label} ${elapsed(spin.t0)}`), 100);
+}
+function stopSpinner() {
+  if (!spin.timer) return;
+  clearInterval(spin.timer);
+  spin.timer = null;
+  process.stdout.write(CLEAR);
+}
+const log = (...a) => {
+  if (spin.timer) process.stdout.write(CLEAR);
+  console.log(new Date().toLocaleTimeString(), ...a);
+};
+/** An indented progress line under the current job. */
+const step = (text) => {
+  if (spin.timer) process.stdout.write(CLEAR);
+  console.log(`  ${text}`);
+};
+const oneLine = (text, max = 110) => {
+  const t = String(text)
+    .replace(/^\s*\*\*(.+?)\*\*\s*/, '$1 — ')
+    .replace(/\*\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+
+/** Show one event of `codex exec --json`. */
+function showEvent(ev) {
+  const item = ev.item;
+  if (ev.type === 'turn.started') spinner('Codex 识别中');
+  else if (ev.type === 'item.started' && item?.type === 'reasoning') spinner('思考中');
+  else if (ev.type === 'item.completed' && item?.type === 'reasoning' && item.text) {
+    step(`💭 ${oneLine(item.text)}`);
+    spinner('Codex 识别中');
+  } else if (ev.type === 'item.started' && item?.type === 'command_execution') step(`$ ${oneLine(item.command ?? '')}`);
+  else if (ev.type === 'item.completed' && item?.type === 'agent_message') spinner('整理结果');
+  else if (ev.type === 'turn.completed' && ev.usage) {
+    const u = ev.usage;
+    step(`🔢 token：输入 ${u.input_tokens ?? 0}（缓存 ${u.cached_input_tokens ?? 0}）· 输出 ${u.output_tokens ?? 0}${u.reasoning_output_tokens ? `（思考 ${u.reasoning_output_tokens}）` : ''}`);
+  } else if (ev.type === 'error' || ev.type === 'turn.failed') step(`⚠ ${oneLine(ev.message ?? ev.error?.message ?? JSON.stringify(ev))}`);
+}
+
+/** The rows Codex read, one line each. */
+function showRows(rows, job, offset = 0) {
+  const acc = new Map(job.context.accounts.map((a) => [a.id, a.name]));
+  const TYPE = { expense: '支出', income: '收入', transfer: '转账', repay: '还款' };
+  rows.forEach((r, i) => {
+    const sign = r.type === 'income' ? '+' : r.type === 'expense' ? '-' : '';
+    const money = r.amount ? `${sign}${r.amount} ${r.currency ?? ''}`.trim() : r.originalAmount ? `${r.originalAmount} ${r.originalCurrency ?? ''}（原币）` : '金额?';
+    const from = acc.get(r.accountId) ?? (r.accountHint ? `「${r.accountHint}」` : '账户?');
+    const to = r.toAccountId ? ` → ${acc.get(r.toAccountId) ?? '?'}` : '';
+    const flag = r.confidence === 'low' || r.issues?.length ? ` ⚠ ${oneLine(r.issues?.join('；') || '没把握', 40)}` : '';
+    step(`${String(offset + i + 1).padStart(3)}. ${r.date ?? '日期?'}  ${TYPE[r.type] ?? r.type}  ${money}  ${r.counterparty ?? ''}  [${from}${to}]${flag}`);
+  });
+}
 
 async function call(method, path, body) {
   const res = await fetch(`${BASE}/api/agent${path}`, {
@@ -117,25 +188,32 @@ const OUTPUT_SCHEMA = {
   required: ['rows', 'notes'],
 };
 
-function prompt(job, files) {
-  const rework = job.feedback || job.reworkRowIds || job.rows.length > 0;
-  const booked = job.rows.filter((r) => r.transactionId).map((r) => r.id);
+/**
+ * One round's prompt. `round` = { files: [{ index, name }], rows (the draft rows of these
+ * images), reworkRowIds (of these rows, or null), k, n }.
+ */
+function prompt(job, round) {
+  const { files, rows, reworkRowIds } = round;
+  const rework = job.feedback || reworkRowIds || rows.length > 0;
+  const booked = rows.filter((r) => r.transactionId).map((r) => r.id);
   const lines = [
     '你在把记账相关的截图（支付宝/微信/银行 App 的账单列表或详情、小票、信用卡账单等）读成流水草稿，供用户在网页上核对后入账。',
-    `附件图片依次是 ${files.map((f, i) => `image ${i} = ${f}`).join('，')}。`,
+    `附件图片依次是 ${files.map((f) => `image ${f.index} = ${f.name}`).join('，')}；每行的 image 填这里的编号。`,
+    ...(round.n > 1 ? [`这一批共 ${job.images.length} 张截图，分 ${round.n} 组处理，这是第 ${round.k} 组：只输出这几张图里的交易。`] : []),
     '不要运行任何命令，也不要读写文件；只按给定的 JSON schema 输出最终结果。',
     '',
     '## 规则',
     '- 每笔交易一行。多张截图有重叠（滚动截图）时，同一笔只输出一次。image 填它出自哪张图（0 开始）。',
-    '- 跳过交易失败、已关闭、已撤销的记录；"退款"记为 income（counterparty 写原商户，note 写"退款"）。',
+    '- 按交易时间从早到晚排列所有行（最早的在前）。',
+    '- 跳过交易失败、已关闭、已撤销的记录；"退款"记为 income，counterparty 写原商户。',
     `- date：YYYY-MM-DD。截图没有年份时按今天 ${job.context.today} 推断（不晚于今天）。看不清就 null。`,
     '- amount：账户实际扣款/入账的金额，正数的十进制字符串，如 "12.50"，不带货币符号；currency：这个金额的币种（三位代码，如 CNY、USD）。',
     '- 外币消费（商户标价币种 ≠ 账户币种）：originalAmount/originalCurrency 填商户标价；amount/currency 填实际扣的账户币种金额，看不到就都填 null（入账时按汇率换算）。',
     '- type：支出 expense、收入 income；信用卡还款 = repay：accountId 是付款账户（储蓄卡、余额等），toAccountId 是被还款的信用卡账户（type 为 credit），只认得出卡号后四位时也可以把那张信用卡填在 cardId；其他账户之间互转、充值/提现 = transfer：accountId 是转出方，toAccountId 是转入方。跨币种时 toAmount 填到账金额。',
-    '- accountId / cardId / toAccountId 只能用下面 context.accounts 里的 id。按截图上的支付方式（如"招商银行信用卡(1234)"、"余额宝"）对照账户名、机构名和卡的 last4。用户说明里指定了账户时以说明为准。没有把握就填 null，并把截图上的原文写进 accountHint。',
-    '- categoryId 只能用 context.categories 里 kind 与 type 一致的 id；同一商户优先沿用 context.history 里以前用过的分类。不确定就 null。transfer 一般不填分类，repay 不填分类。',
+    '- accountId / cardId / toAccountId 只能用下面 context.accounts 里的 id。按截图上的支付方式（如"招商银行信用卡(1234)"、"余额宝"）对照账户名、机构名和卡的 last4。用户说明里指定了账户时以说明为准。账户只能根据截图上显示的支付方式或用户说明判断：不要根据商户历史、其他行或余额变化去推断，每一行单独判断；截图没有显示支付方式又没有说明时填 null，并把截图上能看到的相关原文写进 accountHint。',
+    '- categoryId：expense 和 income 每一行都必须填，只能用 context.categories 里 kind 与 type 一致的 id（name 是「父分类 / 子分类」，优先选最具体的子分类）。同一商户优先沿用 context.history 里以前用过的分类；没有历史就按商户名称、商品和金额推断最接近的分类；完全看不出用途时选「其他」一类的兜底分类，并在 issues 里写明分类是推断的。transfer 和 repay 填 null。',
     '- tagIds 只能用 context.tags 里的 id，通常留空（账户默认标签会自动加上）。',
-    '- counterparty：商户或对方名称，简洁，去掉订单号之类的后缀。note：商品名称等有用信息，没有就 null。externalId：订单号/交易单号，看得到就填，否则 null。',
+    '- counterparty：商户或对方名称，简洁，去掉订单号之类的后缀。note 一律填 null，不写备注。externalId：订单号/交易单号，看得到就填，否则 null。',
     '- confidence：对这一行的整体把握。issues：用中文简短列出不确定的地方（如"金额被遮挡"、"年份是推断的"），没有就空数组。',
     '- notes：用中文 1–3 句话总结读到了什么、哪里需要用户注意。',
   ];
@@ -143,10 +221,10 @@ function prompt(job, files) {
   if (rework) {
     lines.push('', '## 这是返工');
     if (job.feedback) lines.push(`用户反馈：${job.feedback}`);
-    lines.push('当前草稿（金额是最小货币单位的整数，例如 1250 = 12.50；你输出时仍用十进制字符串）：', JSON.stringify(job.rows));
-    if (job.reworkRowIds?.length) {
+    lines.push('当前草稿（这几张图的行；金额是最小货币单位的整数，例如 1250 = 12.50；你输出时仍用十进制字符串）：', JSON.stringify(rows));
+    if (reworkRowIds?.length) {
       lines.push(
-        `只返回这些行的新版本：${JSON.stringify(job.reworkRowIds)}。ref 填原行 id；一行要拆成多行时都填同一个 ref；确实需要新增的行 ref 填 null。其他行不要返回（会原样保留）。`,
+        `只返回这些行的新版本：${JSON.stringify(reworkRowIds)}。ref 填原行 id；一行要拆成多行时都填同一个 ref；确实需要新增的行 ref 填 null。其他行不要返回（会原样保留）。`,
       );
     } else {
       lines.push('重新读全部图片，返回完整列表；与草稿里某行是同一笔时 ref 填它的 id，否则 null。');
@@ -160,7 +238,7 @@ function prompt(job, files) {
 }
 
 function runCodex(dir, files, text) {
-  const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never', '-C', dir, '--output-schema', join(dir, 'schema.json'), '-o', join(dir, 'out.json')];
+  const args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '--ephemeral', '--color', 'never', '--json', '-C', dir, '--output-schema', join(dir, 'schema.json'), '-o', join(dir, 'out.json')];
   if (MODEL) args.push('-m', MODEL);
   for (const f of files) args.push('-i', join(dir, f));
   const env = { ...process.env };
@@ -168,15 +246,31 @@ function runCodex(dir, files, text) {
   return new Promise((ok, fail) => {
     const child = spawn('codex', args, { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
-    child.stdout.on('data', () => {});
+    let buf = '';
+    child.stdout.on('data', (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('{')) continue;
+        try {
+          showEvent(JSON.parse(line));
+        } catch {
+          // not an event line
+        }
+      }
+    });
     child.stderr.on('data', (d) => (stderr = (stderr + d).slice(-4000)));
     const timer = setTimeout(() => child.kill('SIGTERM'), TIMEOUT_MS);
     child.on('error', (e) => {
       clearTimeout(timer);
+      stopSpinner();
       fail(e.code === 'ENOENT' ? new Error('codex CLI not found — install it with: npm i -g @openai/codex') : e);
     });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      stopSpinner();
       if (signal) return fail(new Error(`Codex stopped after ${TIMEOUT_MS / 60_000} min (${signal})`));
       if (code !== 0) return fail(new Error(`Codex exited with ${code}: ${stderr.trim().split('\n').slice(-5).join(' ')}`));
       ok();
@@ -185,27 +279,81 @@ function runCodex(dir, files, text) {
   });
 }
 
+/** Image indexes in rounds of PER_ROUND; a rework of some rows reads only their images. */
+function planRounds(job) {
+  const n = job.images.length;
+  const redo = job.reworkRowIds?.length ? new Set(job.reworkRowIds) : null;
+  let indexes = job.images.map((_, i) => i);
+  if (redo) {
+    const picked = job.rows.filter((r) => redo.has(r.id));
+    if (picked.length && picked.every((r) => r.image != null && r.image < n)) indexes = [...new Set(picked.map((r) => r.image))].sort((x, y) => x - y);
+  }
+  const groups = [];
+  for (let i = 0; i < indexes.length; i += PER_ROUND) groups.push(indexes.slice(i, i + PER_ROUND));
+  return groups.map((images, k) => {
+    const mine = new Set(images);
+    // Rows without a (known) image go with the first round.
+    const rows = job.rows.filter((r) => (r.image != null && r.image < n ? mine.has(r.image) : k === 0));
+    const reworkRowIds = redo ? rows.filter((r) => redo.has(r.id)).map((r) => r.id) : null;
+    return { images, rows, reworkRowIds: reworkRowIds?.length ? reworkRowIds : null, k: k + 1, n: groups.length };
+  });
+}
+
+const sameTx = (a, b) =>
+  a.type === b.type && a.date === b.date && a.amount === b.amount && (a.currency ?? '') === (b.currency ?? '') && (a.counterparty ?? '') === (b.counterparty ?? '');
+
 async function handle(job) {
-  log(`▶ ${job.title} (attempt ${job.attempt}, ${job.images.length} image(s)${job.reworkRowIds ? `, rework ${job.reworkRowIds.length} row(s)` : job.feedback ? ', rework' : ''})`);
-  const dir = mkdtempSync(join(tmpdir(), 'zui-codex-'));
+  log(`▶ ${job.title}（第 ${job.attempt} 次，${job.images.length} 张图${job.reworkRowIds ? `，返工 ${job.reworkRowIds.length} 行` : job.feedback ? '，返工' : ''}）`);
+  if (job.feedback) step(`💬 反馈：${oneLine(job.feedback)}`);
+  const t0 = Date.now();
+  const rounds = planRounds(job);
+  const total = rounds.reduce((n, r) => n + r.images.length, 0);
+  if (rounds.length > 1) step(`📦 分 ${rounds.length} 组，每组最多 ${PER_ROUND} 张`);
+  const rows = [];
+  const notes = [];
+  let done = 0;
   try {
-    const files = [];
-    for (const [i, img] of job.images.entries()) {
-      const name = `image-${i}.${EXT[img.mime] ?? 'img'}`;
-      writeFileSync(join(dir, name), await call('GET', `/jobs/${job.id}/images/${img.id}`));
-      files.push(name);
+    for (const round of rounds) {
+      const dir = mkdtempSync(join(tmpdir(), 'zui-codex-'));
+      try {
+        const files = [];
+        for (const [i, index] of round.images.entries()) {
+          const img = job.images[index];
+          const name = `image-${index}.${EXT[img.mime] ?? 'img'}`;
+          spin.round = round.n > 1 ? `第 ${round.k}/${round.n} 组 · ` : '';
+          spinner(`下载图片 ${i + 1}/${round.images.length}`);
+          writeFileSync(join(dir, name), await call('GET', `/jobs/${job.id}/images/${img.id}`));
+          files.push({ index, name });
+        }
+        stopSpinner();
+        spin.round = round.n > 1 ? `第 ${round.k}/${round.n} 组 · ` : '';
+        step(`↓ ${round.n > 1 ? `第 ${round.k}/${round.n} 组：` : ''}图 ${round.images.map((i) => i + 1).join('、')}，交给 Codex${MODEL ? `（${MODEL}）` : ''}`);
+        writeFileSync(join(dir, 'schema.json'), JSON.stringify(OUTPUT_SCHEMA));
+        await runCodex(dir, files.map((f) => f.name), prompt(job, { ...round, files }));
+        const out = JSON.parse(readFileSync(join(dir, 'out.json'), 'utf8'));
+        if (!Array.isArray(out.rows)) throw new Error('Codex returned no rows');
+        // A transaction on both sides of a round boundary (overlapping screenshots) is kept once.
+        const first = round.images[0];
+        const fresh = out.rows.filter((r) => !(r.image === first && rows.some((p) => p.image === first - 1 && sameTx(p, r))));
+        rows.push(...fresh);
+        showRows(fresh, job, rows.length - fresh.length);
+        if (out.notes) {
+          notes.push(out.notes);
+          step(`📝 ${oneLine(out.notes, 200)}`);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+      done += round.images.length;
+      // Keeps the job's lease and shows "第 k/n 组" on the page.
+      if (round.k < round.n) await call('POST', `/jobs/${job.id}/progress`, { attempt: job.attempt, done, total });
     }
-    writeFileSync(join(dir, 'schema.json'), JSON.stringify(OUTPUT_SCHEMA));
-    await runCodex(dir, files, prompt(job, files));
-    const out = JSON.parse(readFileSync(join(dir, 'out.json'), 'utf8'));
-    if (!Array.isArray(out.rows)) throw new Error('Codex returned no rows');
-    const r = await call('POST', `/jobs/${job.id}/result`, { attempt: job.attempt, rows: out.rows, notes: out.notes ?? null });
-    log(`✓ ${job.title}: ${out.rows.length} row(s) read, draft now has ${r.rows}`);
+    const r = await call('POST', `/jobs/${job.id}/result`, { attempt: job.attempt, rows, notes: notes.join(' ').slice(0, 4000) || null });
+    log(`✓ ${job.title}：读到 ${rows.length} 行，草稿共 ${r.rows} 行，用时 ${elapsed(t0)}，去网页核对`);
   } catch (e) {
-    log(`✗ ${job.title}: ${e.message}`);
+    stopSpinner();
+    log(`✗ ${job.title}：${e.message}`);
     if (e.status !== 409) await call('POST', `/jobs/${job.id}/fail`, { attempt: job.attempt, error: String(e.message).slice(0, 3000) }).catch(() => {});
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 

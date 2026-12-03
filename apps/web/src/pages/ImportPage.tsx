@@ -9,6 +9,7 @@ import {
   PictureOutlined,
   PlusOutlined,
   RedoOutlined,
+  RollbackOutlined,
   RobotOutlined,
   SaveOutlined,
   StopOutlined,
@@ -120,10 +121,14 @@ function NewBatchCard({ onCreated, onFiles, onClose }: { onCreated: (id: string)
     (list: File[]) => {
       const images = list.filter((f) => f.type.startsWith('image/'));
       if (!images.length) return;
-      setFiles((cur) => [...cur, ...images].slice(0, IMPORT_MAX_IMAGES));
+      setFiles((cur) => {
+        const next = [...cur, ...images];
+        if (next.length > IMPORT_MAX_IMAGES) void message.warning(t('imp.tooManyFiles', { n: IMPORT_MAX_IMAGES, dropped: next.length - IMPORT_MAX_IMAGES }));
+        return next.slice(0, IMPORT_MAX_IMAGES);
+      });
       onFiles?.();
     },
-    [onFiles],
+    [onFiles, message, t],
   );
 
   // Paste screenshots straight from the clipboard (⌘V).
@@ -444,7 +449,7 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [bulkOpen, setBulkOpen] = useState(false);
   const [reworkOpen, setReworkOpen] = useState(false);
-  const [working, setWorking] = useState<null | 'save' | 'rework' | 'commit' | 'cancel'>(null);
+  const [working, setWorking] = useState<null | 'save' | 'rework' | 'commit' | 'cancel' | 'uncommit'>(null);
   const [preview, setPreview] = useState<number | null>(null);
   const [shown, setShown] = useState(0);
   const loadedAt = useRef<string>('');
@@ -564,6 +569,21 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
       void message.success(t('imp.reworkQueued'));
     });
 
+  const uncommit = () =>
+    run('uncommit', async () => {
+      if (dirty) await save(true);
+      const ids = selected.filter((x) => rows.find((r) => r.id === x)?.transactionId);
+      const r = await post<{ undone: number; batch: ImportBatchDto }>(`/imports/${id}/uncommit`, ids.length ? { rowIds: ids } : {});
+      setErrors({});
+      setSelected([]);
+      loadedAt.current = '';
+      qc.setQueryData(['import', id], r.batch);
+      await invalidateLedger(qc);
+      await qc.invalidateQueries({ queryKey: ['imports'] });
+      await qc.invalidateQueries({ queryKey: ['statements'] });
+      void message.success(t('imp.undone', { n: r.undone }));
+    });
+
   const cancel = () =>
     run('cancel', async () => {
       const res = await post<ImportBatchDto>(`/imports/${id}/cancel`, {});
@@ -632,7 +652,10 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
 
   if (isLoading || !batch) return <Card loading />;
 
-  const selectable = readOnly ? [] : rows.filter((r) => !r.transactionId).map((r) => r.id);
+  const selectable = readOnly ? [] : rows.map((r) => r.id);
+  const bookedCount = rows.filter((r) => r.transactionId).length;
+  const selectedBooked = rows.filter((r) => r.transactionId && selected.includes(r.id)).length;
+  const hasImages = batch.images.length > 0;
   const toCommit = rows.filter((r) => r.include && !r.transactionId && (!selected.length || selected.includes(r.id)));
   const notReady = toCommit.filter((r) => importRowProblems(r).length).length;
   const imgUrl = (i: number) => (batch.images[i] ? `/api/imports/${id}/images/${batch.images[i].id}` : '');
@@ -672,7 +695,7 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
     return (
       <div key={r.id} className={cls}>
         <div className="imp-row-head">
-          <Checkbox checked={isSelected} disabled={off} aria-label={`${i + 1}`} onChange={(e) => setSelected((cur) => (e.target.checked ? [...cur, r.id] : cur.filter((x) => x !== r.id)))} />
+          <Checkbox checked={isSelected} disabled={readOnly} aria-label={`${i + 1}`} onChange={(e) => setSelected((cur) => (e.target.checked ? [...cur, r.id] : cur.filter((x) => x !== r.id)))} />
           <span className="imp-row-n">{i + 1}</span>
           {r.image !== null && batch.images[r.image] && (
             <Tooltip title={t('imp.fromImage', { n: r.image + 1 })}>
@@ -900,7 +923,6 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
     );
   };
 
-  const hasImages = batch.images.length > 0;
   return (
     <Card
       className="imp-batch-card"
@@ -931,7 +953,7 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
           showIcon
           icon={<Spin size="small" />}
           style={{ marginBottom: 12 }}
-          title={batch.status === 'queued' ? t('imp.queued') : t('imp.working')}
+          title={batch.status === 'queued' ? t('imp.queued') : batch.progress ? t('imp.progress', { done: batch.progress.done, total: batch.progress.total }) : t('imp.working')}
           description={batch.feedback ? `${t('imp.feedback')}: ${batch.feedback}` : undefined}
           action={
             <Button size="small" icon={<StopOutlined />} loading={working === 'cancel'} onClick={cancel}>
@@ -999,9 +1021,18 @@ function BatchView({ id, onDeleted }: { id: string; onDeleted: () => void }) {
             <Button icon={<SaveOutlined />} disabled={readOnly || !dirty} loading={working === 'save'} onClick={() => run('save', async () => void (await save()))}>
               {t('common.save')}
             </Button>
-            <Button icon={<RedoOutlined />} disabled={readOnly} onClick={() => setReworkOpen(true)}>
-              {t('imp.rework')}
-            </Button>
+            {bookedCount > 0 && (
+              <Popconfirm title={t('imp.undoConfirm', { n: selectedBooked || bookedCount })} onConfirm={uncommit} disabled={readOnly}>
+                <Button icon={<RollbackOutlined />} danger disabled={readOnly} loading={working === 'uncommit'}>
+                  {selectedBooked ? t('imp.undoSelected', { n: selectedBooked }) : t('imp.undo')}
+                </Button>
+              </Popconfirm>
+            )}
+            <Tooltip title={!hasImages ? t('imp.noImagesRework') : undefined}>
+              <Button icon={<RedoOutlined />} disabled={readOnly || !hasImages} onClick={() => setReworkOpen(true)}>
+                {t('imp.rework')}
+              </Button>
+            </Tooltip>
             <Tooltip title={notReady ? t('imp.notReady', { n: notReady }) : undefined}>
               <Button type="primary" icon={<CheckOutlined />} disabled={readOnly || !toCommit.length} loading={working === 'commit'} onClick={commit}>
                 {selected.length ? t('imp.commitSelected', { n: toCommit.length }) : t('imp.commit', { n: toCommit.length })}

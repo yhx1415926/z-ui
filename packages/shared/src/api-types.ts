@@ -251,6 +251,8 @@ export interface TransactionDto {
   extra: Record<string, unknown>;
   createdAt: number;
   updatedAt: number;
+  /** With `balance=1`: the account's balance in this currency right after this transaction. */
+  balanceAfter?: number | null;
 }
 
 export interface CurrencySums {

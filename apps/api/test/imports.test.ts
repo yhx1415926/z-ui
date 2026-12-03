@@ -370,3 +370,100 @@ describe('credit card repayments', () => {
     expect(accs.find((a) => a.id === f.accountId)!.currencies[0]!.balance).toBe(97000);
   });
 });
+
+describe('draft order and notes', () => {
+  it('rows are sorted oldest first, Codex notes dropped, the user\'s note survives a rework', async () => {
+    const c = await signedIn();
+    const f = await fixtures(c);
+    const token = await makeToken(c);
+    const id = await queuedBatch(c);
+    await agent(token, 'POST', '/api/agent/claim');
+    await agent(token, 'POST', `/api/agent/jobs/${id}/result`, {
+      attempt: 1,
+      rows: [
+        row({ date: '2026-10-12', counterparty: 'C', note: '拿铁', accountId: f.accountId }),
+        row({ date: null, counterparty: 'X', accountId: f.accountId }),
+        row({ date: '2026-10-03', counterparty: 'A', note: '订单详情', accountId: f.accountId }),
+        row({ date: '2026-10-12', counterparty: 'D', accountId: f.accountId }),
+        row({ date: '2026-10-05', counterparty: 'B', accountId: f.accountId }),
+      ],
+    });
+    let b = (await c.get(`/api/imports/${id}`)).json as ImportBatchDto;
+    expect(b.rows.map((r) => r.counterparty)).toEqual(['A', 'B', 'C', 'D', 'X']);
+    expect(b.rows.every((r) => r.note === null)).toBe(true);
+
+    // The user writes a note on C, then has Codex redo C (which comes back with another date).
+    const rows = b.rows.map(({ duplicateOf: _a, duplicateRow: _b, ...r }) => (r.counterparty === 'C' ? { ...r, note: '和同事' } : r));
+    await c.put(`/api/imports/${id}/rows`, { rows });
+    const cId = b.rows[2]!.id;
+    await c.post(`/api/imports/${id}/submit`, { rowIds: [cId], feedback: '日期是 10-01' });
+    const job = (await agent(token, 'POST', '/api/agent/claim')).json as AgentJobDto;
+    await agent(token, 'POST', `/api/agent/jobs/${id}/result`, { attempt: job.attempt, rows: [row({ ref: cId, date: '2026-10-01', counterparty: 'C', note: 'Codex 的备注', accountId: f.accountId })] });
+    b = (await c.get(`/api/imports/${id}`)).json as ImportBatchDto;
+    expect(b.rows.map((r) => r.counterparty)).toEqual(['C', 'A', 'B', 'D', 'X']);
+    expect(b.rows[0]!.note).toBe('和同事');
+  });
+});
+
+describe('undo booking, progress, history', () => {
+  it('undo deletes the booked transactions (both legs of a transfer) and restores the drafts', async () => {
+    const c = await signedIn();
+    const f = await fixtures(c);
+    const token = await makeToken(c);
+    const id = await queuedBatch(c);
+    await agent(token, 'POST', '/api/agent/claim');
+    await agent(token, 'POST', `/api/agent/jobs/${id}/result`, {
+      attempt: 1,
+      rows: [
+        row({ date: '2026-10-01', amount: '10.00', accountId: f.accountId, counterparty: 'A' }),
+        row({ date: '2026-10-02', amount: '20.00', accountId: f.savingsId, counterparty: 'B' }),
+        row({ type: 'transfer', date: '2026-10-03', amount: '5.00', accountId: f.accountId, toAccountId: f.savingsId }),
+      ],
+    });
+    // Each row keeps its own account through booking.
+    const ok = await c.post(`/api/imports/${id}/commit`, {});
+    expect(ok.status).toBe(200);
+    const txs = (await c.get('/api/transactions?pageSize=50')).json.items as { accountId: string; counterparty: string | null; type: string }[];
+    expect(txs.find((x) => x.counterparty === 'A')!.accountId).toBe(f.accountId);
+    expect(txs.find((x) => x.counterparty === 'B')!.accountId).toBe(f.savingsId);
+    const bal = async () => Object.fromEntries(((await c.get('/api/accounts')).json as { id: string; currencies: { balance: number }[] }[]).map((a) => [a.id, a.currencies[0]!.balance]));
+    expect(await bal()).toMatchObject({ [f.accountId]: 100000 - 1000 - 500, [f.savingsId]: -2000 + 500 });
+
+    const b = ok.json.batch as ImportBatchDto;
+    // Undo one row, then the rest.
+    const one = await c.post(`/api/imports/${id}/uncommit`, { rowIds: [b.rows[0]!.id] });
+    expect(one.status).toBe(200);
+    expect(one.json.undone).toBe(1);
+    expect(one.json.batch.rows[0].transactionId).toBeNull();
+    expect(one.json.batch.rows[1].transactionId).not.toBeNull();
+    const rest = await c.post(`/api/imports/${id}/uncommit`, {});
+    expect(rest.json).toMatchObject({ undone: 2, transactions: 3 });
+    expect(rest.json.batch.status).toBe('review');
+    expect(rest.json.batch.rows.every((r: ImportRow) => r.transactionId === null)).toBe(true);
+    expect(await bal()).toMatchObject({ [f.accountId]: 100000, [f.savingsId]: 0 });
+    expect(((await c.get('/api/transactions?pageSize=50')).json.items as unknown[]).length).toBe(0);
+    expect((await c.post(`/api/imports/${id}/uncommit`, {})).json.code).toBe('NOTHING_TO_UNDO');
+    // And it can be booked again.
+    expect((await c.post(`/api/imports/${id}/commit`, {})).status).toBe(200);
+  });
+
+  it('progress keeps the lease and shows on the page; history carries no accounts', async () => {
+    const c = await signedIn();
+    const f = await fixtures(c);
+    await c.post('/api/transactions', { type: 'expense', accountId: f.accountId, amount: 500, occurredAt: '2026-09-01', counterparty: 'Starbucks', categoryId: f.expenseCat });
+    const token = await makeToken(c);
+    const id = await queuedBatch(c);
+    const job = (await agent(token, 'POST', '/api/agent/claim')).json as AgentJobDto;
+    expect(job.context.history[0]).toEqual({ counterparty: 'Starbucks', categoryId: f.expenseCat, count: 1 });
+
+    t.advance(14 * 60_000);
+    expect((await agent(token, 'POST', `/api/agent/jobs/${id}/progress`, { attempt: job.attempt, done: 6, total: 40 })).status).toBe(200);
+    expect((await c.get(`/api/imports/${id}`)).json).toMatchObject({ status: 'working', progress: { done: 6, total: 40 }, notes: null });
+    // 14 more minutes: past the original lease, but the heartbeat renewed it.
+    t.advance(14 * 60_000);
+    expect((await agent(token, 'POST', '/api/agent/claim')).status).toBe(204);
+    expect((await agent(token, 'POST', `/api/agent/jobs/${id}/progress`, { attempt: job.attempt + 1, done: 1, total: 2 })).status).toBe(409);
+    await agent(token, 'POST', `/api/agent/jobs/${id}/result`, { attempt: job.attempt, rows: [row({ accountId: f.accountId })], notes: '好了' });
+    expect((await c.get(`/api/imports/${id}`)).json).toMatchObject({ status: 'review', progress: null, notes: '好了' });
+  });
+});

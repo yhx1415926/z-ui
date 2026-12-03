@@ -14,6 +14,22 @@ import { SectionTabs } from '../layouts/sections.tsx';
 import { searchable, useAccountOptions, useLookups } from '../lib/format.ts';
 
 const SHOW_HIDDEN_KEY = 'zui-tx-hidden';
+const SHOW_BALANCE_KEY = 'zui-tx-balance';
+
+function readFlag(key: string) {
+  try {
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+function writeFlag(key: string, on: boolean) {
+  try {
+    localStorage.setItem(key, on ? '1' : '0');
+  } catch {
+    /* private mode */
+  }
+}
 const FILTER_KEYS = ['accountId', 'institutionId', 'type', 'categoryId', 'tagId', 'from', 'to', 'q', 'currency'] as const;
 
 export function TransactionsPage() {
@@ -27,21 +43,17 @@ export function TransactionsPage() {
   const [modal, setModal] = useState<{ open: boolean; editing: TransactionDto | null }>({ open: false, editing: null });
   const [search, setSearch] = useState(params.get('q') ?? '');
   // Small everyday spending tagged "hidden" stays out of the list unless shown (remembered).
-  const [showHidden, setShowHidden] = useState(() => {
-    try {
-      return localStorage.getItem(SHOW_HIDDEN_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
+  const [showHidden, setShowHidden] = useState(() => readFlag(SHOW_HIDDEN_KEY));
   const toggleHidden = (on: boolean) => {
     setShowHidden(on);
     setPage(1);
-    try {
-      localStorage.setItem(SHOW_HIDDEN_KEY, on ? '1' : '0');
-    } catch {
-      /* private mode */
-    }
+    writeFlag(SHOW_HIDDEN_KEY, on);
+  };
+  // Running balance per row, for reconciling against the bank (remembered).
+  const [showBalance, setShowBalance] = useState(() => readFlag(SHOW_BALANCE_KEY));
+  const toggleBalance = (on: boolean) => {
+    setShowBalance(on);
+    writeFlag(SHOW_BALANCE_KEY, on);
   };
   const hiddenTag = L.tags.find((x) => x.name.toLowerCase() === HIDDEN_TAG);
 
@@ -53,8 +65,9 @@ export function TransactionsPage() {
     }
     // Filtering by the hidden tag itself obviously wants to see those.
     if (showHidden || (hiddenTag && f.tagId === hiddenTag.id)) f.hidden = '1';
+    if (showBalance) f.balance = '1';
     return f;
-  }, [params, page, pageSize, showHidden, hiddenTag]);
+  }, [params, page, pageSize, showHidden, showBalance, hiddenTag]);
   const { data, isFetching } = useTransactions(filters);
 
   const setFilter = (k: (typeof FILTER_KEYS)[number], v: string | null | undefined) => {
@@ -122,6 +135,21 @@ export function TransactionsPage() {
         </>
       ),
     },
+    ...(showBalance
+      ? [
+          {
+            key: 'balance',
+            title: t('tx.balanceAfter'),
+            align: 'right' as const,
+            render: (_: unknown, tx: TransactionDto) =>
+              tx.balanceAfter == null ? (
+                <span className="muted">—</span>
+              ) : (
+                <MoneyText minor={tx.balanceAfter} currency={tx.currency} style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', color: 'var(--ant-color-text-secondary)' }} />
+              ),
+          },
+        ]
+      : []),
   ];
 
   const range = params.get('from') && params.get('to') ? ([dayjs(params.get('from')), dayjs(params.get('to'))] as const) : null;
@@ -221,6 +249,12 @@ export function TransactionsPage() {
             <label className="muted switch-label">
               <Switch size="small" checked={showHidden} onChange={toggleHidden} />
               {t('tx.showHidden')}
+            </label>
+          </Tooltip>
+          <Tooltip title={t('tx.runBalanceHint')}>
+            <label className="muted switch-label">
+              <Switch size="small" checked={showBalance} onChange={toggleBalance} />
+              {t('tx.runBalance')}
             </label>
           </Tooltip>
         </Space>

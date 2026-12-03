@@ -304,6 +304,8 @@ export const transactionQuerySchema = z.object({
   hidden: z.enum(['0', '1']).optional(),
   /** "1": include stock-trade cash legs (left out unless filtering by that type). */
   trades: z.enum(['0', '1']).optional(),
+  /** "1": add each row's account balance right after it (for reconciling). */
+  balance: z.enum(['0', '1']).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).default(50),
 });

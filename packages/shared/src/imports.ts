@@ -19,8 +19,8 @@ export const CONFIDENCE_LEVELS = ['high', 'medium', 'low'] as const;
 export const IMPORT_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 /** Base64 length of one image (≈ 700 KB of bytes; the web app downsizes before uploading). */
 export const IMPORT_IMAGE_MAX_B64 = 960_000;
-export const IMPORT_MAX_IMAGES = 20;
-export const IMPORT_MAX_ROWS = 500;
+export const IMPORT_MAX_IMAGES = 100;
+export const IMPORT_MAX_ROWS = 1000;
 
 /** Scopes an API token can carry. `import` = read import jobs and submit drafts, nothing else. */
 export const API_TOKEN_SCOPES = ['import'] as const;
@@ -94,6 +94,11 @@ export const importRowsSchema = z.object({
   rows: z.array(importRowSchema).max(IMPORT_MAX_ROWS),
 });
 
+export const importUncommitSchema = z.object({
+  /** Undo only these rows. Absent = every booked row of the batch. */
+  rowIds: z.array(z.string().min(1).max(40)).max(IMPORT_MAX_ROWS).nullish(),
+});
+
 export const importCommitSchema = z.object({
   /** Book only these rows (they must be ticked). Absent = every ticked, unbooked row. */
   rowIds: z.array(z.string().min(1).max(40)).max(IMPORT_MAX_ROWS).nullish(),
@@ -152,6 +157,13 @@ export const agentResultSchema = z.object({
   notes: z.string().max(4000).nullish(),
 });
 
+/** Between rounds of a long job: keeps the lease and tells the page how far Codex is. */
+export const agentProgressSchema = z.object({
+  attempt: z.number().int().min(1),
+  done: z.number().int().min(0).max(IMPORT_MAX_IMAGES),
+  total: z.number().int().min(1).max(IMPORT_MAX_IMAGES),
+});
+
 export const agentFailSchema = z.object({
   attempt: z.number().int().min(1),
   error: z.string().trim().min(1).max(4000),
@@ -185,6 +197,8 @@ export interface ImportBatchSummaryDto {
 }
 
 export interface ImportBatchDto extends Omit<ImportBatchSummaryDto, 'rowCount' | 'bookedCount' | 'imageCount'> {
+  /** While Codex works through a long batch in rounds: images done / total. */
+  progress: { done: number; total: number } | null;
   instructions: string | null;
   feedback: string | null;
   reworkRowIds: string[] | null;
@@ -249,8 +263,11 @@ export interface AgentContextDto {
   }[];
   categories: { id: string; kind: 'expense' | 'income'; name: string }[];
   tags: { id: string; name: string }[];
-  /** Merchants booked before and where they usually went, to file new rows the same way. */
-  history: { counterparty: string; accountId: string; categoryId: string | null; count: number }[];
+  /**
+   * Merchants booked before and their usual category, to file new rows the same way. No
+   * accounts: the account comes from the screenshot (or the user's notes), never from habit.
+   */
+  history: { counterparty: string; categoryId: string | null; count: number }[];
 }
 
 // ------------------------------------------------------------------ helpers

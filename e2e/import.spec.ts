@@ -147,7 +147,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
   const rows = page.locator('.imp-row');
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(1)).toContainText('Checking 余额');
-  await expect(rows.nth(2)).toContainText('原币');
+  await expect(rows.nth(0)).toContainText('原币');
   await shot(page, '51-import-review');
 
   // Booking with an incomplete row: nothing is written, the row is marked.
@@ -156,7 +156,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
   await expect(rows.nth(1)).toHaveClass(/imp-row-error/);
 
   // Rework one row, then take it back (the runner isn't going to answer this time).
-  await rows.nth(0).locator('.ant-checkbox-input').first().check();
+  await rows.nth(2).locator('.ant-checkbox-input').first().check();
   await page.getByRole('button', { name: btn('让 Codex 返工') }).click();
   await modal(page).getByRole('textbox').fill('金额应该是 39.00');
   await modal(page).getByRole('button', { name: btn('发送') }).click();
@@ -168,7 +168,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
     attempt: 2,
     rows: [row({ ref: again.json.reworkRowIds[0], amount: '39.00', currency: 'CNY', cardId: ids.card, counterparty: '星巴克咖啡' })],
   });
-  await expect(rows.nth(0).locator('input[value="39.00"]')).toBeVisible({ timeout: 15_000 });
+  await expect(rows.nth(2).locator('input[value="39.00"]')).toBeVisible({ timeout: 15_000 });
 
   // Bulk edit: the unreadable row gets the savings account.
   await rows.nth(1).locator('.ant-checkbox-input').first().check();
@@ -250,4 +250,37 @@ test('a credit card repayment row, reviewed in a narrow window, pays the stateme
   await page.locator('.imp-batch').filter({ hasText: 'E2E 账单' }).click();
   await expect(page.locator('.imp-row')).toHaveCount(3);
   await shot(page, '56-import-wide');
+});
+
+test('undo booking brings the rows back as drafts', async () => {
+  await page.goto('/import');
+  await page.locator('.imp-batch').filter({ hasText: 'E2E 账单' }).click();
+  const rows = page.locator('.imp-row');
+  await expect(rows).toHaveCount(3);
+  // The screenshots are gone (fully booked), so no rework.
+  await expect(page.getByRole('button', { name: btn('让 Codex 返工') })).toBeDisabled();
+  await page.getByRole('button', { name: btn('撤销入账') }).click();
+  await page.locator('.ant-popconfirm:visible').getByRole('button', { name: /确\s*定|OK/ }).click();
+  await expect(page.getByText('已撤销 3 笔入账')).toBeVisible();
+  await expect(page.locator('.ant-card-head').getByText('待核对')).toBeVisible();
+  await expect(rows.filter({ hasText: '已入账' })).toHaveCount(0);
+  await page.goto('/transactions');
+  await expect(page.locator('.ant-table-row').filter({ hasText: '星巴克咖啡' })).toHaveCount(0);
+});
+
+test('余额计算 shows each row\'s account balance', async () => {
+  await page.goto(`/transactions?accountId=${ids.savings}`);
+  await expect(page.getByRole('columnheader', { name: '余额', exact: true })).toHaveCount(0);
+  await page.locator('label').filter({ hasText: '余额计算' }).locator('.ant-switch').click();
+  await expect(page.getByRole('columnheader', { name: '余额', exact: true })).toBeVisible();
+  const accs = await api<{ id: string; currencies: { balance: number }[] }[]>('GET', '/accounts');
+  const balance = accs.find((a) => a.id === ids.savings)!.currencies[0]!.balance;
+  const first = page.locator('.ant-table-row').first();
+  const cells = first.locator('td');
+  const text = await cells.nth((await cells.count()) - 1).innerText();
+  expect(Number(text.replace(/[^\d.-]/g, ''))).toBe(balance / 100);
+  await shot(page, '57-running-balance');
+  // Remembered after a reload.
+  await page.reload();
+  await expect(page.getByRole('columnheader', { name: '余额', exact: true })).toBeVisible();
 });

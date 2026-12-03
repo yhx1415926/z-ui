@@ -7,7 +7,9 @@ import {
   agentResultSchema,
   currencyDecimals,
   IMPORT_MAX_IMAGES,
+  agentProgressSchema,
   importCommitSchema,
+  importUncommitSchema,
   importCreateSchema,
   importImageSchema,
   importRowProblems,
@@ -31,11 +33,11 @@ import {
 } from '@z-ui/shared';
 import { requireToken } from '../auth/apitoken.ts';
 import type { DB } from '../db/client.ts';
-import { apiTokens, creditStatements, importBatches, importImages, institutions, transactions, transactionTags } from '../db/schema.ts';
+import { apiTokens, billOccurrences, creditStatements, importBatches, importImages, institutions, transactions, transactionTags } from '../db/schema.ts';
 import type { AppBindings, Deps } from '../env.ts';
 import { audit } from '../lib/audit.ts';
 import { pairsOf, recalcOps } from '../lib/balances.ts';
-import { chunkRows } from '../lib/chunks.ts';
+import { chunkIds, chunkRows, inChunks } from '../lib/chunks.ts';
 import { body, fail, notFound } from '../lib/http.ts';
 import { newId } from '../lib/id.ts';
 import { runBatch } from '../lib/ledger.ts';
@@ -140,8 +142,12 @@ async function withDuplicates(db: DB, userId: string, rows: ImportRow[]): Promis
   });
 }
 
+/** While a job runs, `notes` holds its progress ("@progress 8/40"); Codex's summary replaces it. */
+const PROGRESS = /^@progress (\d+)\/(\d+)$/;
+
 async function batchDto(db: DB, b: BatchRow): Promise<ImportBatchDto> {
   const [images, rows] = await Promise.all([imagesMeta(db, b.id), withDuplicates(db, b.userId, parseRows(b.rows))]);
+  const p = b.notes ? PROGRESS.exec(b.notes) : null;
   return {
     id: b.id,
     title: b.title,
@@ -150,7 +156,8 @@ async function batchDto(db: DB, b: BatchRow): Promise<ImportBatchDto> {
     instructions: b.instructions,
     feedback: b.feedback,
     reworkRowIds: b.reworkRowIds,
-    notes: b.notes,
+    notes: p ? null : b.notes,
+    progress: p && b.status === 'working' ? { done: Number(p[1]), total: Number(p[2]) } : null,
     error: b.error,
     claimedAt: b.claimedAt,
     committedAt: b.committedAt,
@@ -183,7 +190,7 @@ async function agentContext(c: C) {
     cachedLookups(db, userId),
     db.select({ id: institutions.id, name: institutions.name }).from(institutions).where(eq(institutions.userId, userId)),
     db
-      .select({ counterparty: transactions.counterparty, accountId: transactions.accountId, categoryId: transactions.categoryId, n: count() })
+      .select({ counterparty: transactions.counterparty, categoryId: transactions.categoryId, n: count() })
       .from(transactions)
       .where(
         and(
@@ -193,7 +200,7 @@ async function agentContext(c: C) {
           inArray(transactions.type, ['income', 'expense']),
         ),
       )
-      .groupBy(transactions.counterparty, transactions.accountId, transactions.categoryId)
+      .groupBy(transactions.counterparty, transactions.categoryId)
       .orderBy(desc(count()))
       .limit(200),
   ]);
@@ -225,7 +232,7 @@ async function agentContext(c: C) {
       })),
     categories: lk.categories.filter((x) => !x.archived).map((x) => ({ id: x.id, kind: x.kind, name: path(x.id) })),
     tags: lk.tags,
-    history: history.map((h) => ({ counterparty: h.counterparty!, accountId: h.accountId, categoryId: h.categoryId, count: h.n })),
+    history: history.map((h) => ({ counterparty: h.counterparty!, categoryId: h.categoryId, count: h.n })),
   };
   return { ctx, lk };
 }
@@ -355,7 +362,8 @@ export function normalizeAgentRows(input: AgentRow[], lk: Lk, defaultCurrency: s
       categoryId,
       tagIds: tagIds.slice(0, 20),
       counterparty: r.counterparty,
-      note: r.note,
+      // Notes are the user's: Codex never writes one.
+      note: null,
       image: r.image != null && r.image >= 0 && r.image <= IMPORT_MAX_IMAGES ? r.image : null,
       externalId: r.externalId,
       accountHint: r.accountHint,
@@ -376,14 +384,21 @@ export function mergeRows(current: ImportRow[], fresh: { row: ImportRow; ref: st
   const usable = fresh.filter((f) => !(f.ref && booked.has(f.ref)));
   if (!reworkIds?.length) return [...current.filter((r) => r.transactionId), ...usable.map((f) => f.row)];
   const redo = new Set(reworkIds.filter((id) => !booked.has(id)));
+  const before = new Map(current.map((r) => [r.id, r]));
   const byRef = new Map<string, ImportRow[]>();
   const extra: ImportRow[] = [];
   for (const f of usable) {
-    if (f.ref && redo.has(f.ref)) byRef.set(f.ref, [...(byRef.get(f.ref) ?? []), { ...f.row, id: byRef.has(f.ref) ? f.row.id : f.ref }]);
+    // A reworked row keeps the note the user wrote on it.
+    if (f.ref && redo.has(f.ref)) byRef.set(f.ref, [...(byRef.get(f.ref) ?? []), { ...f.row, id: byRef.has(f.ref) ? f.row.id : f.ref, note: before.get(f.ref)!.note }]);
     else extra.push(f.row);
   }
   // A reworked row Codex left out is kept as it was (never silently deleted).
   return [...current.flatMap((r) => (redo.has(r.id) && byRef.has(r.id) ? byRef.get(r.id)! : [r])), ...extra];
+}
+
+/** Oldest first; rows without a date go last; the same day keeps Codex's order (stable sort). */
+export function byDate(rows: ImportRow[]): ImportRow[] {
+  return [...rows].sort((a, b) => (a.occurredAt ?? '9999').localeCompare(b.occurredAt ?? '9999'));
 }
 
 // ------------------------------------------------------------------ browser routes
@@ -637,6 +652,50 @@ export const importRoutes = new Hono<AppBindings>()
     return c.json({ booked: planned.length, transactions: txRows.length, batch: await batchDto(db, { ...b, rows: nextRows, status: allDone ? 'done' : 'review', committedAt: t, updatedAt: t }) });
   })
 
+  /**
+   * Undo booking: delete the transactions this batch wrote (a transfer's both legs and its fee
+   * included) and turn the rows back into drafts. Transactions already deleted by hand are skipped.
+   */
+  .post('/:id/uncommit', async (c) => {
+    const input = await body(c, importUncommitSchema);
+    const { db, now } = c.var.deps;
+    const userId = c.var.user.id;
+    const b = await ownBatch(db, userId, c.req.param('id'));
+    if (b.status === 'queued' || b.status === 'working') fail(409, 'Codex is reading this batch', 'IMPORT_BUSY');
+    const rows = parseRows(b.rows);
+    const wanted = input.rowIds ? new Set(input.rowIds) : null;
+    const undo = rows.filter((r) => r.transactionId && (!wanted || wanted.has(r.id)));
+    if (undo.length === 0) fail(400, 'nothing booked to undo', 'NOTHING_TO_UNDO');
+    const firstLegs = await inChunks(
+      undo.map((r) => r.transactionId!),
+      (part) => db.select().from(transactions).where(and(eq(transactions.userId, userId), inArray(transactions.id, part))),
+    );
+    if (firstLegs.some((l) => l.type === 'trade')) fail(409, 'delete stock trades on the investments page', 'TRADE_TX');
+    const groups = [...new Set(firstLegs.map((l) => l.transferGroupId ?? l.feeOf).filter((g): g is string => !!g))];
+    const grouped = await inChunks(groups, (part) =>
+      db
+        .select()
+        .from(transactions)
+        .where(and(eq(transactions.userId, userId), or(inArray(transactions.transferGroupId, part), inArray(transactions.feeOf, part)))),
+      40,
+    );
+    const legs = [...new Map([...firstLegs, ...grouped].map((l) => [l.id, l])).values()];
+    const ids = legs.map((l) => l.id);
+    const undone = new Set(undo.map((r) => r.id));
+    const nextRows = rows.map((r) => (undone.has(r.id) ? { ...r, transactionId: null } : r));
+    const t = now();
+    const status = nextRows.length ? ('review' as const) : ('draft' as const);
+    await runBatch(db, [
+      ...chunkIds(ids).map((part) => db.update(billOccurrences).set({ status: 'pending', transactionId: null, updatedAt: t }).where(inArray(billOccurrences.transactionId, part))),
+      ...chunkIds(ids).map((part) => db.delete(transactionTags).where(inArray(transactionTags.transactionId, part))),
+      ...chunkIds(ids).map((part) => db.delete(transactions).where(and(eq(transactions.userId, userId), inArray(transactions.id, part)))),
+      ...recalcOps(db, pairsOf(legs)),
+      db.update(importBatches).set({ rows: nextRows, status, committedAt: null, updatedAt: t }).where(eq(importBatches.id, b.id)),
+    ]);
+    await audit(c, 'import.uncommit', { batch: b.id, rows: undo.length, transactions: ids.length });
+    return c.json({ undone: undo.length, transactions: ids.length, batch: await batchDto(db, { ...b, rows: nextRows, status, committedAt: null, updatedAt: t }) });
+  })
+
   .delete('/:id', async (c) => {
     const { db } = c.var.deps;
     const b = await ownBatch(db, c.var.user.id, c.req.param('id'));
@@ -674,7 +733,7 @@ export const agentRoutes = new Hono<AppBindings>()
     // Conditional, so two runners never get the same job.
     const [b] = await db
       .update(importBatches)
-      .set({ status: 'working', claimedAt: t, attempt: sql`${importBatches.attempt} + 1`, updatedAt: t })
+      .set({ status: 'working', claimedAt: t, attempt: sql`${importBatches.attempt} + 1`, notes: null, updatedAt: t })
       .where(
         and(
           eq(importBatches.id, next.id),
@@ -717,6 +776,19 @@ export const agentRoutes = new Hono<AppBindings>()
     return imageResponse(img);
   })
 
+  .post('/jobs/:id/progress', async (c) => {
+    const input = await body(c, agentProgressSchema);
+    const { db, now } = c.var.deps;
+    const b = await ownBatch(db, c.var.user.id, c.req.param('id'));
+    if (b.status !== 'working' || b.attempt !== input.attempt) fail(409, 'this job is no longer yours (cancelled or re-queued)', 'STALE_JOB');
+    const t = now();
+    await db
+      .update(importBatches)
+      .set({ claimedAt: t, notes: `@progress ${Math.min(input.done, input.total)}/${input.total}`, updatedAt: t })
+      .where(and(eq(importBatches.id, b.id), eq(importBatches.attempt, input.attempt)));
+    return c.json({ ok: true });
+  })
+
   .post('/jobs/:id/result', async (c) => {
     const input = await body(c, agentResultSchema);
     const { db, now, config } = c.var.deps;
@@ -732,11 +804,11 @@ export const agentRoutes = new Hono<AppBindings>()
       (code) => currencyDecimals(cfg, code),
       new Set(cfg.currencies.map((x) => x.code)),
     );
-    const rows = mergeRows(
+    const rows = byDate(mergeRows(
       parseRows(b.rows),
       fresh.map((row, i) => ({ row, ref: input.rows[i]!.ref ?? null })),
       b.reworkRowIds,
-    );
+    ));
     const t = now();
     await db
       .update(importBatches)

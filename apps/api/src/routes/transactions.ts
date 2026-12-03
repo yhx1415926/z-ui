@@ -334,6 +334,37 @@ export async function sumsByCurrency(db: DB, where: SQL): Promise<CurrencySums[]
     .filter((r) => r.income !== 0 || r.expense !== 0);
 }
 
+/**
+ * Running balance: each listed transaction's account balance (in its currency) right after it,
+ * in the list's order (date, then entry time). Same rule as the cached balance: the opening
+ * balance is the balance at the end of balance_date, so
+ *   after balance_date:      opening + Σ later-than-balance_date amounts up to this one
+ *   on/before balance_date:  opening − Σ on/before-balance_date amounts that come after this one
+ * One query: window sums over the listed rows' accounts, ids passed as one JSON parameter.
+ */
+export async function runningBalances(db: DB, userId: string, rows: { id: string; accountId: string }[]): Promise<Map<string, number>> {
+  if (rows.length === 0) return new Map();
+  const bd = accountCurrencies.balanceDate;
+  const t = transactions;
+  const win = sql`partition by ${t.accountId}, ${t.currency} order by ${t.occurredAt}, ${t.createdAt}, ${t.id}`;
+  const w = db
+    .select({
+      id: t.id,
+      opening: accountCurrencies.openingBalance,
+      post: sql<number>`sum(case when ${bd} is null or ${t.occurredAt} > ${bd} then ${t.amount} else 0 end) over (${win} rows between unbounded preceding and current row)`.as('post'),
+      pre: sql<number>`coalesce(sum(case when ${bd} is not null and ${t.occurredAt} <= ${bd} then ${t.amount} else 0 end) over (${win} rows between 1 following and unbounded following), 0)`.as('pre'),
+    })
+    .from(t)
+    .innerJoin(accountCurrencies, and(eq(accountCurrencies.accountId, t.accountId), eq(accountCurrencies.currency, t.currency)))
+    .where(and(eq(t.userId, userId), sql`${t.accountId} in (select value from json_each(${JSON.stringify([...new Set(rows.map((r) => r.accountId))])}))`))
+    .as('w');
+  const out = await db
+    .select({ id: w.id, opening: w.opening, post: w.post, pre: w.pre })
+    .from(w)
+    .where(sql`${w.id} in (select value from json_each(${JSON.stringify(rows.map((r) => r.id))}))`);
+  return new Map(out.map((r) => [r.id, Number(r.opening) + Number(r.post) - Number(r.pre)]));
+}
+
 /** Every row of the entry a transaction belongs to (a transfer's two legs and its fee). */
 async function legsOf(db: DB, userId: string, id: string): Promise<TxRow[]> {
   const [cur] = await db.select().from(transactions).where(and(eq(transactions.id, id), eq(transactions.userId, userId)));
@@ -395,7 +426,12 @@ export const transactionRoutes = new Hono<AppBindings>()
       db.select({ n: count() }).from(transactions).where(where),
       sumsByCurrency(db, where),
     ]);
-    return c.json({ items: await toDtos(db, c.var.user.id, rows), total: total?.n ?? 0, page: q.page, pageSize: q.pageSize, sums });
+    let items = await toDtos(db, c.var.user.id, rows);
+    if (q.balance === '1') {
+      const run = await runningBalances(db, c.var.user.id, rows);
+      items = items.map((x) => ({ ...x, balanceAfter: run.get(x.id) ?? null }));
+    }
+    return c.json({ items, total: total?.n ?? 0, page: q.page, pageSize: q.pageSize, sums });
   })
 
   /** Merchants used before (most used first), for the counterparty field: one account's, or all. */
