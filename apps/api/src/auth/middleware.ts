@@ -14,7 +14,9 @@ export const CSRF_HEADER = 'x-zui-csrf';
  * which cross-site pages cannot set without a CORS preflight (which we never allow).
  */
 export const csrfGuard: MW = async (c, next) => {
-  if (!SAFE_METHODS.has(c.req.method)) {
+  // /api/agent authenticates only with an Authorization bearer token (never the cookie), which a
+  // cross-site page cannot make the browser send, so there is no ambient credential to abuse.
+  if (!SAFE_METHODS.has(c.req.method) && !c.req.path.startsWith('/api/agent/')) {
     const origin = c.req.header('origin')?.replace(/\/$/, '');
     if (!origin || !c.var.deps.env.ORIGINS.includes(origin)) fail(403, 'origin not allowed', 'BAD_ORIGIN');
     if (c.req.header(CSRF_HEADER) !== '1') fail(403, 'missing CSRF header', 'CSRF');

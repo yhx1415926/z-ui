@@ -120,7 +120,20 @@ export function visibleBalances<C extends { currency: string; balance: number }>
 
 export const cardLabel = (c: Pick<CardDto, 'nickname' | 'brand' | 'last4'>) => `${c.nickname ?? BRAND_META[c.brand].label} •••• ${c.last4}`;
 
-/** Account <Select> options grouped by institution. */
+/**
+ * Type-to-search for any <Select>: matches the option's `search` text (bank, account, card
+ * digits…) or its label, case-insensitively. Spread it onto the Select: {...searchable}.
+ */
+export const searchable = {
+  showSearch: {
+    filterOption: (input: string, option?: { search?: string; label?: unknown; title?: string }) => {
+      const hay = option?.search ?? (typeof option?.label === 'string' ? option.label : (option?.title ?? ''));
+      return hay.toLowerCase().includes(input.trim().toLowerCase());
+    },
+  },
+} as const;
+
+/** Account <Select> options grouped by institution (searchable by bank and account name). */
 export function useAccountOptions(filter?: (a: AccountDto) => boolean) {
   const { institutions, accounts } = useLookups();
   return useMemo(
@@ -131,11 +144,40 @@ export function useAccountOptions(filter?: (a: AccountDto) => boolean) {
           title: i.name,
           options: accounts
             .filter((a) => a.institutionId === i.id && !a.archived && (!filter || filter(a)))
-            .map((a) => ({ value: a.id, label: `${a.name} · ${a.currencies.map((c) => c.currency).join('/')}` })),
+            .map((a) => {
+              const label = `${a.name} · ${a.currencies.map((c) => c.currency).join('/')}`;
+              return { value: a.id, label, search: `${i.name} ${label} ${a.numberLast4 ?? ''}` };
+            }),
         }))
         .filter((g) => g.options.length > 0),
     [institutions, accounts, filter],
   );
+}
+
+/**
+ * Card <Select> options grouped by "bank · account", labelled with the bank so the chosen card
+ * says where it is from. Archived and closed cards are left out (the `keep` id stays, so an
+ * existing choice still shows). Searchable by bank, account, nickname, brand, digits, merchant.
+ */
+export function useCardOptions(filter?: (c: CardDto) => boolean, keep?: string | null) {
+  const { t } = useTranslation();
+  const L = useLookups();
+  return useMemo(() => {
+    const groups = new Map<string, { label: string; title: string; options: { value: string; label: string; search: string }[] }>();
+    for (const c of L.cards) {
+      if (c.id !== keep && (c.archived || c.status === 'closed')) continue;
+      if (filter && !filter(c)) continue;
+      const a = L.acc.get(c.accountId);
+      const bank = a ? (L.inst.get(a.institutionId)?.name ?? '') : '';
+      const group = L.accountLabel(c.accountId) || '—';
+      const virtual = c.form === 'virtual' ? ` · ${t('card.forms.virtual')}` : '';
+      const label = `${bank ? `${bank} · ` : ''}${cardLabel(c)}${virtual}`;
+      const g = groups.get(c.accountId) ?? { label: group, title: group, options: [] };
+      g.options.push({ value: c.id, label, search: `${group} ${label} ${c.brand} ${c.bin ?? ''} ${c.merchant ?? ''}` });
+      groups.set(c.accountId, g);
+    }
+    return [...groups.values()];
+  }, [L, filter, keep, t]);
 }
 
 export function initials(name: string) {

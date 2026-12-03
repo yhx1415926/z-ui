@@ -12,7 +12,8 @@ test.describe.configure({ mode: 'serial' });
 
 const SHOTS = resolve(import.meta.dirname, '../test-results/screens');
 const shot = (page: Page, name: string) => page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
-const btn = (text: string) => new RegExp(`^${text.split('').join('\\s*')}$`);
+// Buttons with an icon are named "edit 编辑": allow the icon's label in front.
+const btn = (text: string) => new RegExp(`^([a-z-]+ )?${text.split('').join('\\s*')}$`);
 const modal = (p: Page) => p.locator('.ant-modal:visible').last();
 
 let context: BrowserContext;
@@ -63,7 +64,8 @@ test('a USD charge paid from a CNY-only wallet: blank = current rate', async () 
   await expect(modal(page).getByText('留空则按当前汇率换算，约 ¥144.00')).toBeVisible();
   await shot(page, '30-foreign-charge');
   await modal(page).getByRole('button', { name: btn('保存') }).click();
-  const row = page.locator('.ant-table-row').filter({ hasText: 'ChatGPT' });
+  // The bills test pays a USD "ChatGPT" from Chase too: this one is the wallet's.
+  const row = page.locator('.ant-table-row').filter({ hasText: 'ChatGPT' }).filter({ hasText: '余额' });
   await expect(row).toContainText('-¥144.00');
   await expect(row).toContainText('$20.00');
 });

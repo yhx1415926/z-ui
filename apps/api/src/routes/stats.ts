@@ -9,6 +9,7 @@ import { convert } from './fx.ts';
 
 const income = sql<number>`coalesce(sum(case when ${transactions.type} = 'income' then ${transactions.amount} else 0 end), 0)`;
 const expense = sql<number>`coalesce(sum(case when ${transactions.type} = 'expense' then -${transactions.amount} else 0 end), 0)`;
+const tax = sql<number>`coalesce(sum(case when ${transactions.type} = 'expense' then coalesce(${transactions.taxAmount}, 0) else 0 end), 0)`;
 
 /**
  * Income/expense statistics per month, expense category, tag and institution. Transfers and
@@ -40,7 +41,7 @@ export const statsRoutes = new Hono<AppBindings>().get('/', async (c) => {
   const cur = transactions.currency;
 
   const [totalRows, monthRows, catRows, tagRows, instRows, rates] = await Promise.all([
-    db.select({ cur, income, expense, n: count() }).from(transactions).where(where).groupBy(cur).orderBy(desc(count())),
+    db.select({ cur, income, expense, tax, n: count() }).from(transactions).where(where).groupBy(cur).orderBy(desc(count())),
     db.select({ cur, month, income, expense }).from(transactions).where(where).groupBy(month, cur),
     db.select({ cur, categoryId: transactions.categoryId, amount: expense, n: count() }).from(transactions).where(isExpense).groupBy(transactions.categoryId, cur),
     db
@@ -99,8 +100,9 @@ export const statsRoutes = new Hono<AppBindings>().get('/', async (c) => {
   const ok = (code: string) => !missing.includes(code) && (!single || code === single);
   const conv = (amount: number | string, from: string) => to(Number(amount), from) ?? 0;
 
-  const totals = { income: 0, expense: 0, count: 0 };
+  const totals = { income: 0, expense: 0, count: 0, tax: 0 };
   for (const r of totalRows.filter((x) => ok(x.cur))) {
+    totals.tax += conv(r.tax, r.cur);
     totals.income += conv(r.income, r.cur);
     totals.expense += conv(r.expense, r.cur);
     totals.count += r.n;

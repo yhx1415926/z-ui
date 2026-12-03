@@ -9,9 +9,13 @@ import { del, patch, post } from '../api/client.ts';
 import { useAction, useStatements } from '../api/hooks.ts';
 import { MoneyInput, MoneyText } from '../components/Money.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
-import { useAccountOptions, useFxConvert, useLookups } from '../lib/format.ts';
+import { cardLabel, searchable, useAccountOptions, useCardOptions, useFxConvert, useLookups } from '../lib/format.ts';
 
-const cardLabel = (c: CardDto) => `${c.nickname ?? c.brand.toUpperCase()} •••• ${c.last4}`;
+/**
+ * Cards with their own credit card statement: credit cards, except virtual cards issued under a
+ * physical card (their spending is on the parent's statement, so counting them would double it).
+ */
+export const ownsStatement = (c: CardDto) => c.funding === 'credit' && !c.archived && !(c.form === 'virtual' && c.parentCardId);
 
 interface StatementForm {
   cardId: string;
@@ -28,7 +32,8 @@ function StatementModal({ open, editing, onClose }: { open: boolean; editing: St
   const { t } = useTranslation();
   const L = useLookups();
   const [form] = Form.useForm<StatementForm>();
-  const creditCards = L.cards.filter((c) => c.funding === 'credit' && !c.archived);
+  const creditCards = L.cards.filter(ownsStatement);
+  const cardOptions = useCardOptions(ownsStatement, editing?.cardId);
   const cardId = Form.useWatch('cardId', form);
   const card = cardId ? L.card.get(cardId) : undefined;
   const cardAccount = card ? L.acc.get(card.accountId) : undefined;
@@ -83,8 +88,9 @@ function StatementModal({ open, editing, onClose }: { open: boolean; editing: St
       <Form form={form} layout="vertical" requiredMark={false} onFinish={(v) => save.mutate(v)} style={{ marginTop: 12 }}>
         <Form.Item name="cardId" label={t('statement.card')} rules={[{ required: true }]}>
           <Select
-            options={creditCards.map((c) => ({ value: c.id, label: cardLabel(c) }))}
-            onChange={(id) => {
+            {...searchable}
+            options={cardOptions}
+            onChange={(id: string) => {
               form.setFieldValue('currency', undefined);
               if (!editing) form.setFieldsValue(defaultsFor(L.card.get(id)));
             }}
@@ -162,6 +168,7 @@ function RepayModal({ statement, onClose }: { statement: StatementDto | null; on
       <Form form={form} layout="vertical" requiredMark={false} onFinish={(v) => repay.mutate(v)} style={{ marginTop: 12 }}>
         <Form.Item name="fromAccountId" label={t('statement.repayFrom')} rules={[{ required: true }]}>
           <Select
+            {...searchable}
             options={accountOptions.map((g) => ({ ...g, options: g.options.filter((o) => o.value !== statement?.accountId) }))}
             onChange={() => form.setFieldValue('fromCurrency', undefined)}
           />
@@ -204,7 +211,7 @@ export function StatementsPage() {
   const [edit, setEdit] = useState<{ open: boolean; editing: StatementDto | null }>({ open: false, editing: null });
   const [repaying, setRepaying] = useState<StatementDto | null>(null);
   const remove = useAction((s: StatementDto) => del(`/statements/${s.id}`), { success: t('common.deleted') });
-  const creditCards = L.cards.filter((c) => c.funding === 'credit' && !c.archived);
+  const creditCards = L.cards.filter(ownsStatement);
 
   const columns: TableColumnsType<StatementDto> = [
     { key: 'card', title: t('statement.card'), render: (_, s) => <span style={{ fontWeight: 500 }}>{L.card.get(s.cardId) ? cardLabel(L.card.get(s.cardId)!) : '—'}</span> },

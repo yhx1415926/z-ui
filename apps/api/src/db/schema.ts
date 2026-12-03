@@ -1,4 +1,5 @@
 import { sql } from 'drizzle-orm';
+import type { BillPhase, TxDefaults } from '@z-ui/shared';
 import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 /**
@@ -176,6 +177,8 @@ export const accounts = sqliteTable(
     numberLast4: text('number_last4'),
     note: text('note'),
     extra: json('extra'),
+    /** Pre-filled on new transactions: category, tags, sales tax region. */
+    txDefaults: text('tx_defaults', { mode: 'json' }).$type<TxDefaults>(),
     sort: integer('sort').notNull().default(0),
     archived: bool('archived').notNull().default(false),
     createdAt: ts('created_at'),
@@ -340,6 +343,9 @@ export const transactions = sqliteTable(
     marketRate: real('market_rate'),
     /** Fee expense of a transfer: the transfer's group id (the fee leaves the source account). */
     feeOf: text('fee_of'),
+    /** Expenses: sales tax contained in `amount` (null = not recorded) and where it was charged. */
+    taxAmount: integer('tax_amount'),
+    taxRegion: text('tax_region'),
     extra: json('extra'),
     createdAt: ts('created_at'),
     updatedAt: ts('updated_at'),
@@ -389,6 +395,13 @@ export const bills = sqliteTable(
     remindDaysBefore: integer('remind_days_before').notNull().default(3),
     active: bool('active').notNull().default(true),
     note: text('note'),
+    /** Introductory prices [{count, amount}]: the first charges, before the regular amount. */
+    phases: text('phases', { mode: 'json' }).$type<BillPhase[]>(),
+    /** Remind to cancel before the first regular-price charge. */
+    cancelAfterTrial: bool('cancel_after_trial').notNull().default(false),
+    /** Marked finished by the user (folded away; no further due dates). */
+    done: bool('done').notNull().default(false),
+    taxRegion: text('tax_region'),
     createdAt: ts('created_at'),
     updatedAt: ts('updated_at'),
   },
@@ -583,4 +596,75 @@ export const notificationLog = sqliteTable(
     sentAt: ts('sent_at'),
   },
   (t) => [uniqueIndex('notify_log_key_uq').on(t.userId, t.key), index('notify_log_user_idx').on(t.userId, t.sentAt)],
+);
+
+// ------------------------------------------------------------------ API tokens & imports
+
+/**
+ * Bearer tokens for scripts (the Codex import runner). Only sha256(token) is stored. A token
+ * is accepted solely by the routes of its scopes (see auth/apitoken.ts), never in place of a
+ * session.
+ */
+export const apiTokens = sqliteTable(
+  'api_tokens',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    prefix: text('prefix').notNull(),
+    scopes: text('scopes', { mode: 'json' }).$type<string[]>().notNull(),
+    createdAt: ts('created_at'),
+    lastUsedAt: integer('last_used_at'),
+    expiresAt: integer('expires_at'),
+  },
+  (t) => [uniqueIndex('api_tokens_hash_uq').on(t.tokenHash), index('api_tokens_user_idx').on(t.userId)],
+);
+
+/** A set of screenshots and the draft rows read from them (see shared/imports.ts). */
+export const importBatches = sqliteTable(
+  'import_batches',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    title: text('title').notNull(),
+    status: text('status', { enum: ['draft', 'queued', 'working', 'review', 'failed', 'done'] }).notNull(),
+    instructions: text('instructions'),
+    feedback: text('feedback'),
+    reworkRowIds: text('rework_row_ids', { mode: 'json' }).$type<string[]>(),
+    rows: text('rows', { mode: 'json' }).$type<unknown[]>().notNull(),
+    notes: text('notes'),
+    error: text('error'),
+    /** Bumped on every claim; a runner's result must quote it. */
+    attempt: integer('attempt').notNull().default(0),
+    claimedAt: integer('claimed_at'),
+    committedAt: integer('committed_at'),
+    createdAt: ts('created_at'),
+    updatedAt: ts('updated_at'),
+  },
+  (t) => [index('import_batches_user_idx').on(t.userId, t.createdAt), index('import_batches_status_idx').on(t.status)],
+);
+
+export const importImages = sqliteTable(
+  'import_images',
+  {
+    id: text('id').primaryKey(),
+    batchId: text('batch_id')
+      .notNull()
+      .references(() => importBatches.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    idx: integer('idx').notNull(),
+    mime: text('mime').notNull(),
+    /** Base64; the web app downsizes images to well under 1 MB first. */
+    data: text('data').notNull(),
+    size: integer('size').notNull(),
+    createdAt: ts('created_at'),
+  },
+  (t) => [index('import_images_batch_idx').on(t.batchId, t.idx)],
 );

@@ -10,6 +10,8 @@ import {
   dueTextZh,
   formatMoney,
   fromParts,
+  introCount,
+  occurrenceAt,
   maskPan,
   microsToString,
   nextDayOfMonth,
@@ -69,10 +71,29 @@ export async function reminderItems(deps: Deps, userId: string, opts: { kinds?: 
       .select({ o: billOccurrences, b: bills })
       .from(billOccurrences)
       .innerJoin(bills, eq(bills.id, billOccurrences.billId))
-      .where(and(eq(billOccurrences.userId, userId), eq(billOccurrences.status, 'pending'), lte(billOccurrences.dueDate, horizon)));
+      .where(and(eq(billOccurrences.userId, userId), eq(billOccurrences.status, 'pending'), lte(billOccurrences.dueDate, horizon), eq(bills.done, false)));
     for (const { o, b } of occ) {
       const vars = { bill: b.name, amount: money(o.amount, b.currency), dueDate: o.dueDate, daysLeft: diffDays(o.dueDate, t), daysOverdue: Math.max(0, diffDays(t, o.dueDate)) };
       push({ key: `bill:${o.id}`, kind: 'bill', title: b.name, date: o.dueDate, amount: o.amount, currency: b.currency, refId: o.id, vars }, b.remindDaysBefore);
+    }
+  }
+
+  // Trials to cancel before the first regular-price charge (until a few days after it).
+  if (want('trial_end')) {
+    const trials = await db
+      .select()
+      .from(bills)
+      .where(and(eq(bills.userId, userId), eq(bills.cancelAfterTrial, true), eq(bills.done, false), eq(bills.active, true)));
+    for (const b of trials) {
+      const n = introCount(b.phases);
+      if (!n || b.kind === 'once') continue;
+      const date = occurrenceAt({ freq: b.freq, interval: b.interval, startDate: b.startDate, endDate: b.endDate }, n);
+      if ((b.endDate && date > b.endDate) || date > horizon || diffDays(t, date) > 3) continue;
+      const vars = { bill: b.name, amount: money(b.amount, b.currency), dueDate: date, daysLeft: diffDays(date, t) };
+      push(
+        { key: `trial_end:${b.id}:${date}`, kind: 'trial_end', title: b.name, date, amount: b.amount, currency: b.currency, refId: b.id, vars },
+        Math.max(b.remindDaysBefore, 3),
+      );
     }
   }
 
@@ -103,7 +124,8 @@ export async function reminderItems(deps: Deps, userId: string, opts: { kinds?: 
   }
 
   for (const cd of cardRows) {
-    if (want('card_due') && cd.funding === 'credit' && cd.dueDay) {
+    // A virtual card issued under a physical card is billed on the parent's statement.
+    if (want('card_due') && cd.funding === 'credit' && cd.dueDay && !(cd.form === 'virtual' && cd.parentCardId)) {
       const due = nextDayOfMonth(t, cd.dueDay);
       // Banks shift due dates around weekends/holidays, so a statement within ±5 days counts.
       const entered = stRows.some((s) => s.cardId === cd.id && Math.abs(diffDays(s.dueDate, due)) <= 5);

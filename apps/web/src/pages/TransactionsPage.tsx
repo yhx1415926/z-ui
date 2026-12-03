@@ -10,7 +10,7 @@ import { useCustomColumns } from '../components/CustomFields.tsx';
 import { MoneyText, TxExtras } from '../components/Money.tsx';
 import { TransactionModal } from '../components/TransactionModal.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
-import { useAccountOptions, useLookups } from '../lib/format.ts';
+import { searchable, useAccountOptions, useLookups } from '../lib/format.ts';
 
 const SHOW_HIDDEN_KEY = 'zui-tx-hidden';
 const FILTER_KEYS = ['accountId', 'institutionId', 'type', 'categoryId', 'tagId', 'from', 'to', 'q', 'currency'] as const;
@@ -165,9 +165,10 @@ export function TransactionsPage() {
             style={{ minWidth: 150 }}
             value={params.get('institutionId') ?? undefined}
             onChange={(v) => setFilter('institutionId', v)}
+            {...searchable}
             options={L.institutions.map((i) => ({ value: i.id, label: i.name }))}
           />
-          <Select allowClear placeholder={t('tx.account')} style={{ minWidth: 180 }} value={params.get('accountId') ?? undefined} onChange={(v) => setFilter('accountId', v)} options={accountOptions} />
+          <Select allowClear placeholder={t('tx.account')} style={{ minWidth: 180 }} value={params.get('accountId') ?? undefined} onChange={(v) => setFilter('accountId', v)} options={accountOptions} {...searchable} />
           <Select
             allowClear
             placeholder={t('common.type')}
@@ -182,6 +183,7 @@ export function TransactionsPage() {
             style={{ minWidth: 90 }}
             value={params.get('currency') ?? undefined}
             onChange={(v) => setFilter('currency', v)}
+            {...searchable}
             options={(cfg?.currencies ?? []).map((c) => ({ value: c.code, label: c.code }))}
           />
           <Select
@@ -199,6 +201,7 @@ export function TransactionsPage() {
             style={{ minWidth: 110 }}
             value={params.get('tagId') ?? undefined}
             onChange={(v) => setFilter('tagId', v)}
+            {...searchable}
             options={L.tags.map((x) => ({ value: x.id, label: x.name }))}
           />
           <Input

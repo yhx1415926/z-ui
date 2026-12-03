@@ -33,11 +33,16 @@ export function occurrenceAt(rec: Recurrence, k: number): string {
 
 /** All due dates within [from, to] (inclusive), honoring startDate/endDate. */
 export function occurrencesBetween(rec: Recurrence, from: string, to: string): string[] {
-  const out: string[] = [];
+  return indexedOccurrencesBetween(rec, from, to).map((o) => o.date);
+}
+
+/** Like occurrencesBetween, with each date's index k (k = 0 is startDate). */
+export function indexedOccurrencesBetween(rec: Recurrence, from: string, to: string): { date: string; k: number }[] {
+  const out: { date: string; k: number }[] = [];
   for (let k = 0; k < MAX_ITERATIONS; k++) {
     const d = occurrenceAt(rec, k);
     if (d > to || (rec.endDate && d > rec.endDate)) break;
-    if (d >= from) out.push(d);
+    if (d >= from) out.push({ date: d, k });
   }
   return out;
 }

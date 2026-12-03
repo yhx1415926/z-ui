@@ -43,6 +43,20 @@
       "when": 1792596609268,
       "tag": "0005_cvv_fee_market_rate",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1794297637502,
+      "tag": "0006_tax_bill_phases_tx_defaults",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796281997156,
+      "tag": "0007_api_tokens_imports",
+      "breakpoints": true
     }
   ]
 }

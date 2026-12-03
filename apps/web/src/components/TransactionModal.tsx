@@ -1,14 +1,15 @@
 import { DeleteOutlined } from '@ant-design/icons';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, App, Button, Checkbox, DatePicker, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Typography } from 'antd';
+import { Alert, App, AutoComplete, Button, Checkbox, DatePicker, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Typography } from 'antd';
 import dayjs, { type Dayjs } from 'dayjs';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
-import { fromMinor, HIDDEN_TAG, type AccountDto, type TagDto, type TransactionDto, type TransactionType } from '@z-ui/shared';
+import { fromMinor, HIDDEN_TAG, taxIncluded, taxRate, withTax, type AccountDto, type TransactionDto, type TransactionType } from '@z-ui/shared';
 import { del, get, post, put } from '../api/client.ts';
 import { errorText, invalidateLedger, useConfig } from '../api/hooks.ts';
-import { cardLabel, useAccountOptions, useDecimals, useFxConvert, useFxLossText, useFxRate, useLookups, useMoney } from '../lib/format.ts';
+import { searchable, useAccountOptions, useCardOptions, useDecimals, useFxConvert, useFxLossText, useFxRate, useLookups, useMoney } from '../lib/format.ts';
+import { ensureTags } from '../lib/tags.ts';
 import { CustomFieldInputs } from './CustomFields.tsx';
 import { MoneyInput } from './Money.tsx';
 
@@ -35,6 +36,9 @@ interface Values {
   occurredAt: Dayjs;
   tagIds?: string[];
   extra?: Record<string, unknown>;
+  /** Sales tax region ('' = none) and the tax inside the amount (null = worked out from the rate). */
+  taxRegion?: string;
+  taxAmount?: number | null;
 }
 
 export interface TxDefaults {
@@ -71,6 +75,8 @@ function initialValues(tx: TransactionDto | null | undefined, d: TxDefaults): Pa
     foreign: !!tx.originalCurrency,
     originalCurrency: tx.originalCurrency ?? undefined,
     originalAmount: tx.originalAmount,
+    taxRegion: tx.taxRegion ?? '',
+    taxAmount: tx.taxAmount,
   };
 }
 
@@ -135,10 +141,28 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
   const originalCurrency = Form.useWatch('originalCurrency', form);
   const originalAmount = Form.useWatch('originalAmount', form);
 
+  /** A new entry picks up the account's defaults: category (of the right kind), tags, tax region. */
+  const applyAccountDefaults = (id: string | undefined) => {
+    const d = id ? L.acc.get(id)?.txDefaults : null;
+    const kind = form.getFieldValue('type') === 'income' ? 'income' : 'expense';
+    const cat = d?.categoryId ? L.cat.get(d.categoryId) : undefined;
+    form.setFieldValue('categoryId', cat && cat.kind === kind && !cat.archived ? cat.id : null);
+    form.setFieldValue('tagIds', d?.tagIds?.filter((x) => L.tag.has(x)) ?? []);
+    form.setFieldValue('taxRegion', d?.taxRegion ?? cfg?.tax.defaultRegion ?? '');
+    form.setFieldValue('taxAmount', null);
+  };
+
   useEffect(() => {
     if (open) {
       form.resetFields();
-      form.setFieldsValue(initialValues(editing, defaults) as Values);
+      const init = initialValues(editing, defaults) as Values;
+      // A stored tax equal to what the rate gives stays automatic (follows amount edits).
+      if (editing && cfg && init.taxAmount !== null && init.taxAmount !== undefined && init.amount) {
+        const r = taxRate(cfg, init.taxRegion);
+        if (r !== null && taxIncluded(init.amount, r) === init.taxAmount) init.taxAmount = null;
+      }
+      form.setFieldsValue(init);
+      if (!editing) applyAccountDefaults(init.accountId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, editing]);
@@ -151,10 +175,23 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
   const toCurrency = toCurField ?? to?.currency;
   const crossCurrency = !!fromCurrency && !!toCurrency && fromCurrency !== toCurrency;
 
-  const cardOptions = useMemo(
-    () => L.cards.filter((c) => c.accountId === accountId && !c.archived && c.status !== 'closed').map((c) => ({ value: c.id, label: cardLabel(c) })),
-    [L.cards, accountId],
-  );
+  const ofAccount = useMemo(() => (c: { accountId: string }) => c.accountId === accountId, [accountId]);
+  const cardOptions = useCardOptions(ofAccount, editing?.cardId);
+  // Merchants used before on this account, most used first.
+  const { data: merchants = [] } = useQuery({
+    queryKey: ['counterparties', accountId],
+    queryFn: () => get<{ name: string; count: number }[]>(`/transactions/counterparties?accountId=${accountId}`),
+    enabled: open && !!accountId,
+    staleTime: 60_000,
+  });
+  const counterparty = Form.useWatch('counterparty', form);
+  const merchantOptions = useMemo(() => {
+    const q = (counterparty ?? '').trim().toLowerCase();
+    return merchants
+      .filter((m) => !q || m.name.toLowerCase().includes(q))
+      .slice(0, 30)
+      .map((m) => ({ value: m.name, label: <span style={{ display: 'flex', justifyContent: 'space-between' }}><span>{m.name}</span><span className="muted">×{m.count}</span></span> }));
+  }, [merchants, counterparty]);
   const categoryOptions = useMemo(
     () => L.categories.filter((c) => !c.archived && c.kind === (type === 'income' ? 'income' : 'expense')).map((c) => ({ value: c.id, label: c.name })),
     [L.categories, type],
@@ -195,6 +232,19 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
         : paidEstimate !== null
           ? t('tx.autoRate', { amount: money(paidEstimate, currency!) })
           : t('tx.noRate', { from: originalCurrency, to: currency });
+  // Sales tax (USD expenses): the part of the amount that is tax, worked out from the region's rate.
+  const taxRegion = Form.useWatch('taxRegion', form) ?? '';
+  const taxAmount = Form.useWatch('taxAmount', form);
+  const taxOn = type === 'expense' && currency === 'USD';
+  const rateNow = cfg ? taxRate(cfg, taxRegion) : null;
+  const paidForTax = amount ?? paidEstimate ?? null;
+  const autoTax = rateNow !== null && paidForTax ? taxIncluded(paidForTax, rateNow) : null;
+  const taxShown = taxAmount ?? autoTax;
+  const taxOptions = useMemo(
+    () => [{ value: '', label: t('tax.none') }, ...(cfg?.tax.regions ?? []).map((r) => ({ value: r.code, label: r.code, title: `${r.name} ${r.rate}%` }))],
+    [cfg, t],
+  );
+
   const currencyOptions = useMemo(() => (cfg?.currencies ?? []).map((c) => ({ value: c.code, label: c.code, title: c.name })), [cfg]);
   const pickForeign = (on: boolean) => {
     if (on && !form.getFieldValue('originalCurrency')) {
@@ -206,12 +256,9 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
     setBusy(true);
     try {
       // Tags typed in the select that don't exist yet are created first.
-      const known = new Set(L.tags.map((x) => x.id));
-      const tagIds: string[] = [];
-      for (const id of v.tagIds ?? []) {
-        if (known.has(id)) tagIds.push(id);
-        else tagIds.push((await post<TagDto>('/tags', { name: id })).id);
-      }
+      const tagIds = await ensureTags(v.tagIds, L.tags);
+      const taxed = v.type === 'expense' && currency === 'USD';
+      const tax = taxed && (v.taxRegion || (v.taxAmount !== null && v.taxAmount !== undefined)) ? { taxRegion: v.taxRegion || null, taxAmount: v.taxAmount ?? autoTax ?? 0 } : { taxRegion: null, taxAmount: null };
       const base = { occurredAt: v.occurredAt.format('YYYY-MM-DD'), note: v.note || null, counterparty: v.counterparty || null, tagIds, extra: v.extra ?? {} };
       const body =
         v.type === 'transfer'
@@ -238,6 +285,7 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
                 amount: v.amount ?? null,
                 originalCurrency: foreign ? originalCurrency : null,
                 originalAmount: foreign ? v.originalAmount : null,
+                ...tax,
               };
       if (editing) await put(`/transactions/${editing.id}`, body);
       else await post('/transactions', body);
@@ -378,9 +426,10 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
               <Select
                 options={accountOptions}
                 showSearch={{ optionFilterProp: 'label' }}
-                onChange={() => {
+                onChange={(id: string) => {
                   form.setFieldValue('cardId', null);
                   form.setFieldValue('currency', undefined);
+                  if (!editing) applyAccountDefaults(id);
                 }}
               />
             </Form.Item>
@@ -425,15 +474,41 @@ function TransactionForm({ open, onClose, editing, defaults = {} }: ModalProps) 
               <>
                 {cardOptions.length > 0 && (
                   <Form.Item name="cardId" label={t('tx.card')}>
-                    <Select allowClear options={cardOptions} placeholder={t('common.optional')} />
+                    <Select allowClear {...searchable} options={cardOptions} placeholder={t('common.optional')} />
                   </Form.Item>
                 )}
                 <Form.Item name="categoryId" label={t('tx.category')}>
                   <Select allowClear options={categoryOptions} showSearch={{ optionFilterProp: 'label' }} placeholder={t('common.optional')} />
                 </Form.Item>
                 <Form.Item name="counterparty" label={t('tx.counterparty')}>
-                  <Input maxLength={128} />
+                  <AutoComplete options={merchantOptions} maxLength={128} allowClear placeholder={merchants.length ? t('tx.counterpartyHint') : undefined} />
                 </Form.Item>
+                {taxOn && (
+                  <Form.Item
+                    label={t('tax.label')}
+                    extra={
+                      taxShown !== null && paidForTax ? (
+                        <span>
+                          {t('tax.split', { price: money(paidForTax - taxShown, 'USD'), tax: money(taxShown, 'USD') })}
+                          {rateNow && amount ? (
+                            <Button type="link" size="small" style={{ paddingInline: 4, height: 'auto' }} onClick={() => (form.setFieldValue('amount', withTax(amount, rateNow)), form.setFieldValue('taxAmount', null))}>
+                              {t('tax.addOnTop', { rate: rateNow })}
+                            </Button>
+                          ) : null}
+                        </span>
+                      ) : undefined
+                    }
+                  >
+                    <Space.Compact block>
+                      <Form.Item name="taxRegion" noStyle>
+                        <Select style={{ width: 96, flex: '0 0 auto' }} options={taxOptions} onChange={() => form.setFieldValue('taxAmount', null)} />
+                      </Form.Item>
+                      <Form.Item name="taxAmount" noStyle>
+                        <MoneyInput currency="USD" placeholder={autoTax !== null ? `${t('tax.auto')} ${fromMinor(autoTax, 2)}` : t('common.optional')} />
+                      </Form.Item>
+                    </Space.Compact>
+                  </Form.Item>
+                )}
               </>
             )}
           </>

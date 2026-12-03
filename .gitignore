@@ -7,10 +7,12 @@ coverage/
 .env
 .env.*
 !.env.example
+!.env.codex.example
 wrangler.jsonc
 wrangler.jsonc.*
 !wrangler.jsonc.example
 backup.sql
+d1-backup-*.sql
 data/
 *.db
 *.db-journal

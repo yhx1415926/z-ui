@@ -22,7 +22,10 @@ export type AuditAction =
   | 'user.update'
   | 'card.reveal'
   | 'card.reveal_cvv'
-  | 'config.save';
+  | 'config.save'
+  | 'token.create'
+  | 'token.revoke'
+  | 'import.commit';
 
 export async function audit(
   c: Context<AppBindings>,

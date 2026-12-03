@@ -4,7 +4,13 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import {
   addDays,
+  billAmountAt,
   billPatchSchema,
+  indexedOccurrencesBetween,
+  introCount,
+  occurrenceAt,
+  taxIncluded,
+  taxRate,
   pairRate,
   billSchema,
   isoDateSchema,
@@ -42,6 +48,26 @@ function dueDates(b: BillRow, from: string, to: string): string[] {
   return occurrencesBetween(recurrence(b), from, to);
 }
 
+/** Due dates with what each charge costs (introductory prices first, then the regular amount). */
+function charges(b: BillRow, from: string, to: string): { date: string; amount: number }[] {
+  if (b.kind === 'once') return dueDates(b, from, to).map((date) => ({ date, amount: b.amount }));
+  return indexedOccurrencesBetween(recurrence(b), from, to).map(({ date, k }) => ({ date, amount: billAmountAt(b.amount, b.phases, k) }));
+}
+
+/** First charge at the regular price, for bills with introductory prices. */
+function trialEnd(b: BillRow): string | null {
+  const n = introCount(b.phases);
+  if (b.kind === 'once' || n === 0) return null;
+  const d = occurrenceAt(recurrence(b), n);
+  return b.endDate && d > b.endDate ? null : d;
+}
+
+/** Sales tax contained in a USD charge, from the bill's region (null when not applicable). */
+function billTax(deps: Deps, b: BillRow, currency: string, amount: number) {
+  const rate = currency === 'USD' ? taxRate(deps.config.get(), b.taxRegion) : null;
+  return rate === null ? {} : { taxAmount: taxIncluded(amount, rate), taxRegion: b.taxRegion };
+}
+
 function nextDue(b: BillRow, onOrAfter: string): string | null {
   if (b.kind === 'once') return b.startDate >= onOrAfter ? b.startDate : null;
   return nextOccurrence(recurrence(b), onOrAfter);
@@ -65,12 +91,12 @@ export async function syncOccurrences(deps: Deps, userId: string, horizon: strin
   const t = now();
   const values = active.flatMap((b) => {
     const last = opts.full ? null : latest.find((l) => l.billId === b.id)?.last;
-    return dueDates(b, last ? addDays(last, 1) : b.startDate, horizon).map((dueDate) => ({
+    return charges(b, last ? addDays(last, 1) : b.startDate, horizon).map(({ date: dueDate, amount }) => ({
       id: newId(),
       userId,
       billId: b.id,
       dueDate,
-      amount: b.amount,
+      amount,
       status: 'pending' as const,
       transactionId: null,
       updatedAt: t,
@@ -139,7 +165,16 @@ async function billDtos(deps: Deps, userId: string, rows: BillRow[]): Promise<Bi
     const last = latest.find((l) => l.billId === b.id)?.last ?? null;
     const after = last && addDays(last, 1) > t ? addDays(last, 1) : t;
     const upcoming = b.kind === 'once' ? (last ? null : nextDue(b, t)) : nextDue(b, after);
-    return { ...rest, freq: b.kind === 'once' ? null : b.freq, nextDueDate: b.active ? (firstPending ?? upcoming) : null };
+    // Settled for good: marked done, a one-time bill with nothing pending, or a subscription past its end.
+    const finished = b.done || (!firstPending && (b.kind === 'once' ? !!last : !!b.endDate && b.endDate < t));
+    return {
+      ...rest,
+      phases: b.phases ?? null,
+      freq: b.kind === 'once' ? null : b.freq,
+      trialEndsAt: trialEnd(b),
+      finished,
+      nextDueDate: b.active && !b.done ? (firstPending ?? upcoming) : null,
+    };
   });
 }
 
@@ -182,6 +217,7 @@ function paymentOps(
 ) {
   // Paid in another currency than billed: remember what was billed (and the market rate then).
   const original = p.currency !== b.currency ? { originalAmount: o.amount, originalCurrency: b.currency, marketRate: p.marketRate ?? null } : {};
+  const tax = billTax(deps, b, p.currency, p.amount);
   const t = deps.now();
   const { rows, ops } = insertLegOps(
     deps.db,
@@ -200,6 +236,7 @@ function paymentOps(
         note: p.note ?? null,
         extra: {},
         ...original,
+        ...tax,
       },
     ],
     [],
@@ -217,11 +254,21 @@ function paymentOps(
  */
 async function applyPastPolicy(deps: Deps, userId: string, b: BillRow, policy: 'record' | 'paid' | 'pending') {
   if (policy === 'pending') return { recorded: 0, markedPaid: 0 };
-  const past = await deps.db
+  const due = await deps.db
     .select()
     .from(billOccurrences)
     .where(and(eq(billOccurrences.billId, b.id), eq(billOccurrences.status, 'pending'), lt(billOccurrences.dueDate, today(deps))));
-  if (past.length === 0) return { recorded: 0, markedPaid: 0 };
+  if (due.length === 0) return { recorded: 0, markedPaid: 0 };
+  // Free trial charges cost nothing: settled without a transaction.
+  const free = due.filter((o) => o.amount === 0);
+  if (free.length) {
+    await runBatch(
+      deps.db,
+      chunkIds(free.map((o) => o.id)).map((ids) => deps.db.update(billOccurrences).set({ status: 'paid', updatedAt: deps.now() }).where(inArray(billOccurrences.id, ids))),
+    );
+  }
+  const past = due.filter((o) => o.amount > 0);
+  if (past.length === 0) return { recorded: 0, markedPaid: free.length };
   const { account, card } = await paymentSource(deps, userId, b);
   const canRecord = policy === 'record' && account && (await currenciesOf(deps.db, account.id)).includes(b.currency);
   if (canRecord) {
@@ -244,6 +291,7 @@ async function applyPastPolicy(deps: Deps, userId: string, b: BillRow, policy: '
             counterparty: b.name,
             note: null,
             extra: {},
+            ...billTax(deps, b, b.currency, o.amount),
           },
         ],
         t,
@@ -270,13 +318,13 @@ async function applyPastPolicy(deps: Deps, userId: string, b: BillRow, policy: '
       ),
       ...recalcOps(db, [{ accountId: account.id, currency: b.currency }]),
     ]);
-    return { recorded: past.length, markedPaid: 0 };
+    return { recorded: past.length, markedPaid: free.length };
   }
   await runBatch(
     deps.db,
     chunkIds(past.map((o) => o.id)).map((ids) => deps.db.update(billOccurrences).set({ status: 'paid', updatedAt: deps.now() }).where(inArray(billOccurrences.id, ids))),
   );
-  return { recorded: 0, markedPaid: past.length };
+  return { recorded: 0, markedPaid: due.length };
 }
 
 const horizon = (deps: Deps) => addDays(today(deps), Math.max(62, deps.config.get().reminders.lookaheadDays));
@@ -312,6 +360,10 @@ export const billRoutes = new Hono<AppBindings>()
       categoryId: fields.categoryId ?? null,
       endDate: fields.kind === 'once' ? null : (fields.endDate ?? null),
       note: fields.note ?? null,
+      phases: fields.kind === 'once' || !fields.phases?.length ? null : fields.phases,
+      cancelAfterTrial: fields.kind !== 'once' && !!fields.phases?.length && !!fields.cancelAfterTrial,
+      done: fields.done ?? false,
+      taxRegion: fields.taxRegion ?? null,
       createdAt: t,
       updatedAt: t,
     };
@@ -338,14 +390,25 @@ export const billRoutes = new Hono<AppBindings>()
       startDate: input.startDate ?? cur.startDate,
       endDate: kind === 'once' ? null : input.endDate !== undefined ? input.endDate : cur.endDate,
     });
+    // Marking a bill done stops it; reopening it resumes it unless told otherwise.
+    const doneUpdate = input.done === true ? { active: false } : input.done === false && cur.done && input.active === undefined ? { active: true } : {};
+    const phases = input.phases !== undefined ? (input.phases?.length ? input.phases : null) : cur.phases;
     const [row] = await deps.db
       .update(bills)
-      .set({ ...defined(input), freq, ...(kind === 'once' && { endDate: null, interval: 1 }), updatedAt: deps.now() })
+      .set({
+        ...defined(input),
+        ...doneUpdate,
+        freq,
+        phases: kind === 'once' ? null : phases,
+        ...((kind === 'once' || !phases) && { cancelAfterTrial: false }),
+        ...(kind === 'once' && { endDate: null, interval: 1 }),
+        updatedAt: deps.now(),
+      })
       .where(and(eq(bills.id, cur.id), eq(bills.userId, userId)))
       .returning();
-    const scheduleChanged = (['kind', 'amount', 'freq', 'interval', 'startDate', 'endDate', 'active'] as const).some(
-      (k) => input[k] !== undefined && input[k] !== cur[k],
-    );
+    const scheduleChanged =
+      (['kind', 'amount', 'freq', 'interval', 'startDate', 'endDate', 'active'] as const).some((k) => row![k] !== cur[k]) ||
+      JSON.stringify(row!.phases ?? null) !== JSON.stringify(cur.phases ?? null);
     if (scheduleChanged) {
       // Unpaid future dates follow the new schedule; paid/skipped history is kept.
       await deps.db
@@ -404,6 +467,11 @@ export const billRoutes = new Hono<AppBindings>()
     const { o, b } = hit;
     if (o.status === 'paid') fail(409, 'already paid', 'ALREADY_PAID');
 
+    // A free (trial) charge is settled without a transaction.
+    if (o.amount === 0 && !input.amount) {
+      await deps.db.update(billOccurrences).set({ status: 'paid', updatedAt: deps.now() }).where(eq(billOccurrences.id, o.id));
+      return c.json({ transaction: null });
+    }
     const { account, card } = await paymentSource(deps, userId, b, { accountId: input.accountId, cardId: input.cardId });
     if (!account) fail(400, 'choose the account or card used to pay', 'ACCOUNT_REQUIRED');
     const held = await currenciesOf(deps.db, account.id);

@@ -378,5 +378,20 @@
     "account": [],
     "card": [],
     "transaction": []
+  },
+  "tax": {
+    "regions": [
+      {
+        "code": "NY",
+        "name": "New York City",
+        "rate": 8.875
+      },
+      {
+        "code": "OR",
+        "name": "Oregon",
+        "rate": 0
+      }
+    ],
+    "defaultRegion": "NY"
   }
 }

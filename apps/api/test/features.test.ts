@@ -228,7 +228,7 @@ describe('statistics', () => {
     const s = (await a.get('/api/stats?from=2026-07-01&to=2026-10-31&currency=USD')).json;
     expect(s).toMatchObject({ currency: 'USD', convertedTo: null, missing: [] });
     expect(s.currencies.sort()).toEqual(['HKD', 'USD']);
-    expect(s.totals).toEqual({ income: 500000, expense: 5549, count: 4 });
+    expect(s.totals).toEqual({ income: 500000, expense: 5549, count: 4, tax: 0 });
     expect(s.months).toEqual([
       { month: '2026-07', income: 0, expense: 0 },
       { month: '2026-08', income: 500000, expense: 2000 },
@@ -249,7 +249,7 @@ describe('statistics', () => {
     await a.put('/api/fx/HKD', { perUsd: 7.8 });
     const all = (await a.get('/api/stats?from=2026-07-01&to=2026-10-31&convertTo=USD')).json;
     expect(all).toMatchObject({ currency: null, convertedTo: 'USD', missing: [] });
-    expect(all.totals).toEqual({ income: 500000, expense: 5549 + 1128, count: 5 }); // HK$88 / 7.8 = $11.28
+    expect(all.totals).toEqual({ income: 500000, expense: 5549 + 1128, count: 5, tax: 0 }); // HK$88 / 7.8 = $11.28
     expect(all.months[2]).toEqual({ month: '2026-09', income: 0, expense: 3549 + 1128 });
     expect(all.byCategory).toEqual([
       { categoryId: ai, amount: 4000, count: 2 },
@@ -264,7 +264,7 @@ describe('statistics', () => {
     expect(inHkd).toMatchObject({ convertedTo: 'HKD', totals: { income: 3900000, count: 5 } });
 
     const hsbcOnly = (await a.get(`/api/stats?from=2026-07-01&to=2026-10-31&institutionId=${hsbc}&currency=HKD`)).json;
-    expect(hsbcOnly.totals).toEqual({ income: 0, expense: 8800, count: 1 });
+    expect(hsbcOnly.totals).toEqual({ income: 0, expense: 8800, count: 1, tax: 0 });
     expect(hsbcOnly.byCategory).toEqual([{ categoryId: null, amount: 8800, count: 1 }]);
   });
 

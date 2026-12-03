@@ -23,6 +23,7 @@
     "test:e2e": "playwright test",
     "lint": "oxlint packages apps",
     "d1:export": "node scripts/export-d1.mjs",
+    "codex-import": "node scripts/codex-import.mjs",
     "cf:dev": "npm run build && wrangler dev --port 8790 --local-upstream localhost:8790",
     "cf:deploy": "node scripts/cf-check.mjs && npm run build && wrangler d1 migrations apply z-ui --remote && wrangler deploy"
   },

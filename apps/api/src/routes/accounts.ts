@@ -1,7 +1,7 @@
 import { and, asc, count, eq, inArray, or, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { Hono } from 'hono';
-import { accountPatchSchema, accountSchema, type AccountCurrencyDto, type AccountDto, type InvestDto } from '@z-ui/shared';
+import { accountPatchSchema, accountSchema, type AccountCurrencyDto, type AccountDto, type InvestDto, type TxDefaults } from '@z-ui/shared';
 import type { DB } from '../db/client.ts';
 import { accountCurrencies, accounts, cards, trades, transactions } from '../db/schema.ts';
 import type { AppBindings } from '../env.ts';
@@ -9,10 +9,21 @@ import { recalcAccountOps, recalcUserOps } from '../lib/balances.ts';
 import { chunkRows, inChunks } from '../lib/chunks.ts';
 import { body, fail, notFound } from '../lib/http.ts';
 import { newId } from '../lib/id.ts';
-import { applyExtra, assertCurrency, defined, ownAccount, ownInstitution, runBatch } from '../lib/ledger.ts';
+import { applyExtra, assertCurrency, assertOwnTags, defined, ownAccount, ownCategory, ownInstitution, runBatch } from '../lib/ledger.ts';
 import { investDto } from './invest.ts';
 
 type Row = typeof accounts.$inferSelect;
+
+/** Defaults for new transactions: the category and tags must be the user's own. */
+async function checkTxDefaults(db: DB, userId: string, d: TxDefaults | null | undefined): Promise<TxDefaults | null> {
+  if (!d) return null;
+  const out: TxDefaults = {};
+  if (d.categoryId) out.categoryId = (await ownCategory(db, userId, d.categoryId)).id;
+  const tagIds = await assertOwnTags(db, userId, d.tagIds);
+  if (tagIds.length) out.tagIds = tagIds;
+  if (d.taxRegion !== undefined && d.taxRegion !== null) out.taxRegion = d.taxRegion;
+  return Object.keys(out).length ? out : null;
+}
 
 /** Stocks held per account, from the positions (market value only for priced symbols). */
 function holdingsByAccount(invest: InvestDto) {
@@ -130,6 +141,7 @@ export const accountRoutes = new Hono<AppBindings>()
       numberLast4: input.numberLast4 ?? null,
       note: input.note ?? null,
       extra: applyExtra(c.var.deps, 'account', {}, input.extra),
+      txDefaults: await checkTxDefaults(db, userId, input.txDefaults),
       sort: input.sort ?? 0,
       archived: input.archived ?? false,
       createdAt: t,
@@ -151,7 +163,7 @@ export const accountRoutes = new Hono<AppBindings>()
     const userId = c.var.user.id;
     const cur = await ownAccount(db, userId, c.req.param('id'));
     if (input.institutionId) await ownInstitution(db, userId, input.institutionId);
-    const { extra, currencies, ...fields } = input;
+    const { extra, currencies, txDefaults, ...fields } = input;
     const ops: BatchItem<'sqlite'>[] = [];
 
     if (currencies) {
@@ -178,6 +190,7 @@ export const accountRoutes = new Hono<AppBindings>()
           ...defined(fields),
           ...(currencies && { currency: currencies[0]!.currency }),
           ...(extra !== undefined && { extra: applyExtra(c.var.deps, 'account', cur.extra, extra) }),
+          ...(txDefaults !== undefined && { txDefaults: await checkTxDefaults(db, userId, txDefaults) }),
           updatedAt: now(),
         })
         .where(and(eq(accounts.id, cur.id), eq(accounts.userId, userId))),

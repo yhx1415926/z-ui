@@ -109,6 +109,30 @@ export const appConfigSchema = z
       cardExpiryDays: z.number().int().min(0).max(365).default(60),
     }),
     customFields: customFieldsSchema,
+    /**
+     * US sales tax: rates (%) per region and the region new expenses default to. Amounts entered
+     * stay what was paid; the tax inside them is shown and stored separately.
+     */
+    tax: z
+      .object({
+        regions: z
+          .array(
+            z.object({
+              code: z.string().regex(/^[A-Z]{2,8}$/),
+              name: z.string().trim().min(1).max(40),
+              rate: z.number().min(0).max(30),
+            }),
+          )
+          .max(20),
+        defaultRegion: z.string().regex(/^[A-Z]{2,8}$/).nullable(),
+      })
+      .default({
+        regions: [
+          { code: 'NY', name: 'New York City', rate: 8.875 },
+          { code: 'OR', name: 'Oregon', rate: 0 },
+        ],
+        defaultRegion: 'NY',
+      }),
   })
   .superRefine((cfg, ctx) => {
     const codes = new Set<string>();

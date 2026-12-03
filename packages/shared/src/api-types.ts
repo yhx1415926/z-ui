@@ -14,6 +14,7 @@ import type {
   SessionMethod,
   TransactionType,
 } from './enums.ts';
+import type { BillPhase } from './extras.ts';
 import type { RecurrenceFreq } from './recurrence.ts';
 
 /** Response shapes of the REST API. Amounts are integer minor units. */
@@ -140,8 +141,16 @@ export interface AccountDto {
   creditUsage: { used: number; limit: number; percent: number; over: boolean } | null;
   /** Pays for stock trades: its USD balance is always shown, even at 0. */
   stockCash: boolean;
+  /** Pre-filled on new transactions in this account. */
+  txDefaults: TxDefaults | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface TxDefaults {
+  categoryId?: string | null;
+  tagIds?: string[];
+  taxRegion?: string | null;
 }
 
 export interface CardDto {
@@ -235,6 +244,9 @@ export interface TransactionDto {
   /** The fee expense of a transfer: its group id, and the transfer's outgoing leg (edit that). */
   feeOf: string | null;
   feeParentId: string | null;
+  /** Expenses: sales tax contained in the amount (null = not recorded) and its region. */
+  taxAmount: number | null;
+  taxRegion: string | null;
   tagIds: string[];
   extra: Record<string, unknown>;
   createdAt: number;
@@ -273,6 +285,14 @@ export interface BillDto {
   remindDaysBefore: number;
   active: boolean;
   note: string | null;
+  phases: BillPhase[] | null;
+  cancelAfterTrial: boolean;
+  done: boolean;
+  taxRegion: string | null;
+  /** First charge at the regular price (introductory prices only). */
+  trialEndsAt: string | null;
+  /** Marked done, or nothing left to pay (one-time bill settled, subscription ended). */
+  finished: boolean;
   nextDueDate: string | null;
   createdAt: number;
   updatedAt: number;
@@ -313,7 +333,7 @@ export interface StatementDto {
   updatedAt: number;
 }
 
-export type ReminderKind = 'bill' | 'statement' | 'card_due' | 'card_expiry' | 'over_limit' | 'autopay_low' | 'price_alert';
+export type ReminderKind = 'bill' | 'trial_end' | 'statement' | 'card_due' | 'card_expiry' | 'over_limit' | 'autopay_low' | 'price_alert';
 
 export interface ReminderDto {
   key: string;
@@ -379,7 +399,8 @@ export interface StatsDto {
   convertedTo: string | null;
   /** Combined view: currencies left out for lack of an FX rate. */
   missing: string[];
-  totals: { income: number; expense: number; count: number };
+  /** tax: sales tax contained in the expenses (where it was recorded). */
+  totals: { income: number; expense: number; count: number; tax: number };
   months: { month: string; income: number; expense: number }[];
   byCategory: { categoryId: string | null; amount: number; count: number }[];
   byTag: { tagId: string; amount: number; count: number }[];

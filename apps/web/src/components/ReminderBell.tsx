@@ -6,6 +6,7 @@ import {
   FieldTimeOutlined,
   RiseOutlined,
   ScheduleOutlined,
+  StopOutlined,
   ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
@@ -21,6 +22,7 @@ import { useMoney } from '../lib/format.ts';
 
 const ICONS: Record<ReminderKind, ReactNode> = {
   bill: <ScheduleOutlined />,
+  trial_end: <StopOutlined />,
   statement: <CreditCardOutlined />,
   card_due: <FieldTimeOutlined />,
   card_expiry: <WarningOutlined />,
@@ -45,7 +47,7 @@ export function ReminderList({ items, compact = false }: { items: ReminderDto[];
   const dismiss = useAction((key: string) => post('/reminders/dismiss', { key }), { success: false, invalidate: ['reminders'] });
   if (items.length === 0) return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('reminders.empty')} />;
   const target = (r: ReminderDto) =>
-    r.kind === 'bill'
+    r.kind === 'bill' || r.kind === 'trial_end'
       ? '/bills'
       : r.kind === 'card_expiry'
         ? '/cards'
@@ -78,7 +80,7 @@ export function ReminderList({ items, compact = false }: { items: ReminderDto[];
               <div style={{ textAlign: 'right' }}>
                 {r.amount !== null && r.currency && <div className="num" style={{ fontWeight: 500 }}>{money(r.amount, r.currency)}</div>}
                 <Tag color={SEVERITY_COLOR[r.severity]} style={{ marginInlineEnd: 0 }}>
-                  {r.kind === 'over_limit' ? t('reminders.overTag') : r.kind === 'price_alert' ? t('reminders.firedTag') : due(r)}
+                  {r.kind === 'over_limit' ? t('reminders.overTag') : r.kind === 'price_alert' ? t('reminders.firedTag') : r.kind === 'trial_end' ? `${t('reminders.cancelTag')} · ${due(r)}` : due(r)}
                 </Tag>
               </div>
               {!compact && (

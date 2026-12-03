@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, inArray, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { Hono, type Context } from 'hono';
 import {
@@ -11,13 +11,13 @@ import {
   type TransactionInput,
 } from '@z-ui/shared';
 import type { DB } from '../db/client.ts';
-import { accounts, billOccurrences, categories, tags, transactions, transactionTags } from '../db/schema.ts';
+import { accountCurrencies, accounts, billOccurrences, cards, categories, tags, transactions, transactionTags } from '../db/schema.ts';
 import type { AppBindings } from '../env.ts';
 import { pairsOf, recalcOps } from '../lib/balances.ts';
 import { inChunks } from '../lib/chunks.ts';
 import { body, fail, notFound, query } from '../lib/http.ts';
 import { newId } from '../lib/id.ts';
-import { accountCurrency, applyExtra, assertCurrency, assertOwnTags, ownAccount, ownCard, ownCategory, runBatch } from '../lib/ledger.ts';
+import { applyExtra, assertCurrency, assertOwnTags, currenciesOf, ownAccount, ownCard, ownCategory, runBatch } from '../lib/ledger.ts';
 import { convertNow, ratesMap } from './fx.ts';
 
 export type TxRow = typeof transactions.$inferSelect;
@@ -30,7 +30,7 @@ type C = Context<AppBindings>;
  * that points at the group (fee_of), so the fee counts as spending in the statistics.
  */
 type Leg = Pick<TxRow, 'accountId' | 'cardId' | 'type' | 'amount' | 'currency' | 'occurredAt' | 'categoryId' | 'counterparty' | 'note' | 'extra'> &
-  Partial<Pick<TxRow, 'originalAmount' | 'originalCurrency' | 'marketRate'>> & {
+  Partial<Pick<TxRow, 'originalAmount' | 'originalCurrency' | 'marketRate' | 'taxAmount' | 'taxRegion'>> & {
     role: 'main' | 'from' | 'to' | 'fee';
   };
 
@@ -76,6 +76,67 @@ export async function toDtos(db: DB, userId: string, rows: TxRow[]): Promise<Tra
   });
 }
 
+/**
+ * The account/card/category/rate lookups planLegs needs. One request books one entry with
+ * dbLookups; a batch (imports) preloads everything once with cachedLookups, so the number of
+ * D1 queries does not grow with the number of rows.
+ */
+export interface Lookups {
+  account(id: string): Promise<typeof accounts.$inferSelect>;
+  /** Currencies held by an account, primary first. */
+  currencies(accountId: string): Promise<string[]>;
+  card(id: string): Promise<typeof cards.$inferSelect>;
+  category(id: string): Promise<typeof categories.$inferSelect>;
+  rates(): Promise<Map<string, number>>;
+}
+
+export function dbLookups(db: DB, userId: string): Lookups {
+  return {
+    account: (id) => ownAccount(db, userId, id),
+    currencies: (id) => currenciesOf(db, id),
+    card: (id) => ownCard(db, userId, id),
+    category: (id) => ownCategory(db, userId, id),
+    rates: () => ratesMap(db),
+  };
+}
+
+/** Everything of the user's in five queries (for validating many rows at once). */
+export async function cachedLookups(db: DB, userId: string) {
+  const [accs, curs, cardRows, cats, tagRows, rates] = await Promise.all([
+    db.select().from(accounts).where(eq(accounts.userId, userId)),
+    db
+      .select({ accountId: accountCurrencies.accountId, currency: accountCurrencies.currency })
+      .from(accountCurrencies)
+      .where(eq(accountCurrencies.userId, userId))
+      .orderBy(asc(accountCurrencies.sort)),
+    db.select().from(cards).where(eq(cards.userId, userId)),
+    db.select().from(categories).where(eq(categories.userId, userId)),
+    db.select({ id: tags.id, name: tags.name }).from(tags).where(eq(tags.userId, userId)),
+    ratesMap(db),
+  ]);
+  const byId = <T extends { id: string }>(rows: T[]) => new Map(rows.map((r) => [r.id, r]));
+  const accMap = byId(accs);
+  const cardMap = byId(cardRows);
+  const catMap = byId(cats);
+  const held = new Map<string, string[]>();
+  for (const r of curs) held.set(r.accountId, [...(held.get(r.accountId) ?? []), r.currency]);
+  const look: Lookups = {
+    account: async (id) => accMap.get(id) ?? notFound('account'),
+    currencies: async (id) => held.get(id) ?? [],
+    card: async (id) => cardMap.get(id) ?? notFound('card'),
+    category: async (id) => catMap.get(id) ?? notFound('category'),
+    rates: async () => rates,
+  };
+  return { look, accounts: accs, held, cards: cardRows, categories: cats, tags: tagRows, rates };
+}
+
+/** The requested currency (must be held by the account) or the account's primary one. */
+async function pickCurrency(look: Lookups, account: { id: string; currency: string; name: string }, requested?: string | null) {
+  if (!requested || requested === account.currency) return account.currency;
+  if (!(await look.currencies(account.id)).includes(requested)) fail(400, `${account.name} does not hold ${requested}`, 'CURRENCY_NOT_HELD');
+  return requested;
+}
+
 /** The user's expense category for fees ("银行手续费"), if there is one. */
 async function feeCategory(db: DB, userId: string): Promise<string | null> {
   const [cat] = await db
@@ -92,24 +153,40 @@ async function feeCategory(db: DB, userId: string): Promise<string | null> {
  * `prev` = the legs being edited: an exchange keeps the market rate it was recorded with while
  * its currencies stay the same (so editing a note never re-rates an old transfer).
  */
-export async function planLegs(c: C, input: TransactionInput, storedExtra: Record<string, unknown>, prev: TxRow[] = []): Promise<Leg[]> {
+export async function planLegs(
+  c: C,
+  input: TransactionInput,
+  storedExtra: Record<string, unknown>,
+  prev: TxRow[] = [],
+  look: Lookups = dbLookups(c.var.deps.db, c.var.user.id),
+): Promise<Leg[]> {
   const { db } = c.var.deps;
   const userId = c.var.user.id;
   const extra = applyExtra(c.var.deps, 'transaction', storedExtra, input.extra);
   // Set explicitly so an edit that drops the foreign amount clears it.
-  const common = { occurredAt: input.occurredAt, note: input.note ?? null, counterparty: input.counterparty ?? null, extra, originalAmount: null, originalCurrency: null, marketRate: null };
+  const common = {
+    occurredAt: input.occurredAt,
+    note: input.note ?? null,
+    counterparty: input.counterparty ?? null,
+    extra,
+    originalAmount: null,
+    originalCurrency: null,
+    marketRate: null,
+    taxAmount: null,
+    taxRegion: null,
+  };
   /** Market rate (B per 1 A) for an exchange: the stored one when editing the same pair, else the current one. */
   const rateFor = async (a: string, b: string, kept: TxRow | undefined, samePair: boolean) => {
     if (kept && samePair) return { rate: kept.marketRate, rates: undefined };
-    const rates = await ratesMap(db);
+    const rates = await look.rates();
     return { rate: pairRate((x) => rates.get(x), a, b), rates };
   };
 
   if (input.type === 'transfer') {
-    const from = await ownAccount(db, userId, input.fromAccountId);
-    const to = await ownAccount(db, userId, input.toAccountId);
-    const fromCurrency = await accountCurrency(db, from, input.fromCurrency);
-    const toCurrency = await accountCurrency(db, to, input.toCurrency);
+    const from = await look.account(input.fromAccountId);
+    const to = await look.account(input.toAccountId);
+    const fromCurrency = await pickCurrency(look, from, input.fromCurrency);
+    const toCurrency = await pickCurrency(look, to, input.toCurrency);
     // Same account is allowed when exchanging between two of its currencies.
     if (from.id === to.id && fromCurrency === toCurrency) fail(400, 'cannot transfer to the same account and currency', 'SAME_ACCOUNT');
     let toAmount = input.toAmount ?? null;
@@ -127,7 +204,7 @@ export async function planLegs(c: C, input: TransactionInput, storedExtra: Recor
       // Left blank: what arrives at the current rate.
       toAmount ??= await convertNow(c.var.deps, input.amount, fromCurrency, toCurrency, 'TO_AMOUNT_REQUIRED', r.rates);
     }
-    const categoryId = input.categoryId ? (await ownCategory(db, userId, input.categoryId)).id : null;
+    const categoryId = input.categoryId ? (await look.category(input.categoryId)).id : null;
     const legs: Leg[] = [
       { ...common, marketRate, role: 'from', type: 'transfer', accountId: from.id, currency: fromCurrency, cardId: null, categoryId, amount: -input.amount },
       { ...common, marketRate, role: 'to', type: 'transfer', accountId: to.id, currency: toCurrency, cardId: null, categoryId, amount: toAmount },
@@ -148,20 +225,20 @@ export async function planLegs(c: C, input: TransactionInput, storedExtra: Recor
     return legs;
   }
 
-  const acc = await ownAccount(db, userId, input.accountId);
-  const currency = await accountCurrency(db, acc, input.currency);
+  const acc = await look.account(input.accountId);
+  const currency = await pickCurrency(look, acc, input.currency);
   if (input.type === 'adjustment') {
     return [{ ...common, role: 'main', type: 'adjustment', accountId: acc.id, currency, cardId: null, categoryId: null, amount: input.amount }];
   }
   let cardId: string | null = null;
   if (input.cardId) {
-    const card = await ownCard(db, userId, input.cardId);
+    const card = await look.card(input.cardId);
     if (card.accountId !== acc.id) fail(400, 'card does not belong to this account', 'CARD_ACCOUNT');
     cardId = card.id;
   }
   let categoryId: string | null = null;
   if (input.categoryId) {
-    const cat = await ownCategory(db, userId, input.categoryId);
+    const cat = await look.category(input.categoryId);
     if (cat.kind !== input.type) fail(400, `category is not an ${input.type} category`, 'CATEGORY_KIND');
     categoryId = cat.id;
   }
@@ -181,7 +258,12 @@ export async function planLegs(c: C, input: TransactionInput, storedExtra: Recor
   }
   if (!paid) fail(400, 'amount required', 'AMOUNT_REQUIRED');
   const amount = input.type === 'income' ? paid : -paid;
-  return [{ ...common, ...original, role: 'main', type: input.type, accountId: acc.id, currency, cardId, categoryId, amount }];
+  // Sales tax is part of what an expense paid (never more than it).
+  const tax =
+    input.type === 'expense' && (input.taxAmount !== null && input.taxAmount !== undefined)
+      ? { taxAmount: Math.min(input.taxAmount, paid), taxRegion: input.taxRegion ?? null }
+      : {};
+  return [{ ...common, ...original, ...tax, role: 'main', type: input.type, accountId: acc.id, currency, cardId, categoryId, amount }];
 }
 
 function legToValues(leg: Leg) {
@@ -275,6 +357,8 @@ export function legRows(userId: string, legs: Leg[], now: number, links: LegLink
     originalAmount: leg.originalAmount ?? null,
     originalCurrency: leg.originalCurrency ?? null,
     marketRate: leg.marketRate ?? null,
+    taxAmount: leg.taxAmount ?? null,
+    taxRegion: leg.taxRegion ?? null,
     id: newId(),
     userId,
     transferGroupId: leg.role === 'fee' ? null : group,
@@ -312,6 +396,22 @@ export const transactionRoutes = new Hono<AppBindings>()
       sumsByCurrency(db, where),
     ]);
     return c.json({ items: await toDtos(db, c.var.user.id, rows), total: total?.n ?? 0, page: q.page, pageSize: q.pageSize, sums });
+  })
+
+  /** Merchants used before (most used first), for the counterparty field: one account's, or all. */
+  .get('/counterparties', async (c) => {
+    const { db } = c.var.deps;
+    const accountId = c.req.query('accountId');
+    const conds = [eq(transactions.userId, c.var.user.id), sql`${transactions.counterparty} is not null and ${transactions.counterparty} <> ''`, ne(transactions.type, 'trade')];
+    if (accountId) conds.push(eq(transactions.accountId, accountId));
+    const rows = await db
+      .select({ name: transactions.counterparty, n: count(), last: sql<string>`max(${transactions.occurredAt})` })
+      .from(transactions)
+      .where(and(...conds))
+      .groupBy(transactions.counterparty)
+      .orderBy(desc(count()), desc(sql`max(${transactions.occurredAt})`))
+      .limit(200);
+    return c.json(rows.map((r) => ({ name: r.name!, count: r.n, last: r.last })));
   })
 
   .get('/:id', async (c) => {

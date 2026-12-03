@@ -12,6 +12,7 @@ import { categoryRoutes, tagRoutes } from './routes/categories.ts';
 import { configRoutes } from './routes/config.ts';
 import { dashboardRoutes } from './routes/dashboard.ts';
 import { fxRoutes } from './routes/fx.ts';
+import { agentRoutes, importRoutes } from './routes/imports.ts';
 import { institutionRoutes } from './routes/institutions.ts';
 import { investRoutes } from './routes/invest.ts';
 import { notifyRoutes } from './routes/notify.ts';
@@ -19,6 +20,7 @@ import { reminderRoutes } from './routes/reminders.ts';
 import { setupRoutes } from './routes/setup.ts';
 import { statementRoutes } from './routes/statements.ts';
 import { statsRoutes } from './routes/stats.ts';
+import { tokenRoutes } from './routes/tokens.ts';
 import { transactionRoutes } from './routes/transactions.ts';
 import { watchRoutes } from './routes/watch.ts';
 
@@ -47,6 +49,8 @@ export const PROTECTED_MOUNTS = {
   '/invest': investRoutes,
   '/watch': watchRoutes,
   '/notify': notifyRoutes,
+  '/imports': importRoutes,
+  '/tokens': tokenRoutes,
 } as const;
 
 export function createApp(deps: Deps, opts: AppOptions) {
@@ -56,6 +60,8 @@ export function createApp(deps: Deps, opts: AppOptions) {
   // /auth and /setup handle their own public vs. signed-in routes.
   api.route('/auth', authRoutes);
   api.route('/setup', setupRoutes);
+  // Scripts (the Codex import runner) authenticate with an API token instead of a session.
+  api.route('/agent', agentRoutes);
   for (const [path, routes] of Object.entries(PROTECTED_MOUNTS)) {
     api.use(`${path}/*`, requireAuth);
     api.route(path, routes);

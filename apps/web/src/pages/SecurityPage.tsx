@@ -1,13 +1,13 @@
-import { CameraOutlined, DeleteOutlined, KeyOutlined, LaptopOutlined, LockOutlined, PlusOutlined, ReloadOutlined, SafetyOutlined } from '@ant-design/icons';
+import { ApiOutlined, CameraOutlined, DeleteOutlined, KeyOutlined, LaptopOutlined, LockOutlined, PlusOutlined, ReloadOutlined, SafetyOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
-import { App, Button, Card, Col, Empty, Form, Input, Modal, Row, Space, Table, Tag, Typography } from 'antd';
+import { App, Button, Card, Col, Empty, Form, Input, Modal, Row, Select, Space, Table, Tag, Typography } from 'antd';
 import dayjs from 'dayjs';
 import relativeTime from 'dayjs/plugin/relativeTime';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { AuditDto, PasskeyDto, SessionDto } from '@z-ui/shared';
+import type { ApiTokenDto, AuditDto, PasskeyDto, SessionDto } from '@z-ui/shared';
 import { del, patch, post } from '../api/client.ts';
-import { errorText, useAction, useAudit, useMe, usePasskeys, useRecoveryCount, useSessions } from '../api/hooks.ts';
+import { errorText, useAction, useApiTokens, useAudit, useMe, usePasskeys, useRecoveryCount, useSessions } from '../api/hooks.ts';
 import { guessDeviceName, isPasskeyCancel, passkeyRegister, passkeysSupported } from '../auth/webauthn.ts';
 import { avatarFromFile, UserAvatar } from '../components/UserAvatar.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
@@ -217,6 +217,103 @@ function SessionsCard() {
   );
 }
 
+/**
+ * API tokens for scripts (the Codex import runner). The token is shown once; a token can only
+ * reach the routes of its scope, never act as a login.
+ */
+function ApiTokensCard() {
+  const { t } = useTranslation();
+  const { data = [] } = useApiTokens();
+  const [creating, setCreating] = useState(false);
+  const [shown, setShown] = useState<string | null>(null);
+  const [form] = Form.useForm<{ name: string; expiresInDays: number | null }>();
+  const create = useAction((v: { name: string; expiresInDays: number | null }) => post<ApiTokenDto & { token: string }>('/tokens', { ...v, scopes: ['import'] }), {
+    invalidate: ['tokens', 'audit'],
+    success: false,
+  });
+  const revoke = useAction((x: ApiTokenDto) => del(`/tokens/${x.id}`), { invalidate: ['tokens', 'audit'], success: t('security.tokenRevoked') });
+  const expiry = (x: ApiTokenDto) =>
+    x.expiresAt === null ? t('security.tokenNoExpiry') : x.expiresAt < Date.now() ? t('security.tokenExpired') : t('security.tokenExpires', { date: dayjs(x.expiresAt).format('YYYY-MM-DD') });
+  return (
+    <Card
+      title={
+        <span>
+          <ApiOutlined /> {t('security.tokens')}
+        </span>
+      }
+      extra={
+        <Button size="small" icon={<PlusOutlined />} onClick={() => (form.resetFields(), setCreating(true))}>
+          {t('security.tokenCreate')}
+        </Button>
+      }
+    >
+      <Typography.Paragraph type="secondary">{t('security.tokensDesc')}</Typography.Paragraph>
+      {data.length === 0 && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />}
+      {data.map((x) => (
+        <div key={x.id} className="row-item">
+          <ApiOutlined style={{ fontSize: 18 }} />
+          <div className="row-main">
+            <div className="row-title">
+              {x.name} <Typography.Text code>{x.prefix}…</Typography.Text>
+              {x.scopes.map((s) => (
+                <Tag key={s} color="blue">
+                  {t(`security.scopes.${s}`)}
+                </Tag>
+              ))}
+            </div>
+            <div className="row-sub">
+              {t('security.lastUsed')} {ago(x.lastUsedAt) ?? t('security.never')} · {expiry(x)}
+            </div>
+          </div>
+          <Button size="small" danger icon={<DeleteOutlined />} onClick={() => revoke.mutate(x)}>
+            {t('security.tokenRevoke')}
+          </Button>
+        </div>
+      ))}
+      <Modal
+        open={creating}
+        title={t('security.tokenCreate')}
+        onCancel={() => setCreating(false)}
+        confirmLoading={create.isPending}
+        onOk={async () => {
+          const v = await form.validateFields();
+          const r = await create.mutateAsync(v);
+          setCreating(false);
+          setShown(r.token);
+        }}
+        destroyOnHidden
+      >
+        <Form form={form} layout="vertical" initialValues={{ name: 'Codex import', expiresInDays: 90 }}>
+          <Form.Item name="name" label={t('common.name')} rules={[{ required: true, max: 64 }]}>
+            <Input />
+          </Form.Item>
+          <Form.Item name="expiresInDays" label={t('security.tokenExpiry')}>
+            <Select
+              options={[
+                { value: 30, label: t('security.tokenDays', { n: 30 }) },
+                { value: 90, label: t('security.tokenDays', { n: 90 }) },
+                { value: 365, label: t('security.tokenDays', { n: 365 }) },
+                { value: null, label: t('security.tokenNoExpiry') },
+              ]}
+            />
+          </Form.Item>
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            {t('security.tokenScopeHint')}
+          </Typography.Paragraph>
+        </Form>
+      </Modal>
+      <Modal open={!!shown} title={t('security.tokenCreated')} onCancel={() => setShown(null)} destroyOnHidden maskClosable={false} footer={<Button type="primary" onClick={() => setShown(null)}>{t('common.done')}</Button>}>
+        <Typography.Paragraph>{t('security.tokenOnce')}</Typography.Paragraph>
+        <Typography.Paragraph code copyable={{ text: shown ?? '' }} style={{ wordBreak: 'break-all' }}>
+          {shown}
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary">{t('security.tokenUsage')}</Typography.Paragraph>
+        <pre className="token-usage">{`# .env.codex  (repo root, git-ignored)\nZUI_URL=${location.origin.replace(':5173', ':8787')}\nZUI_IMPORT_TOKEN=${shown ?? ''}\n\nnpm run codex-import`}</pre>
+      </Modal>
+    </Card>
+  );
+}
+
 function AuditCard() {
   const { t } = useTranslation();
   const { data = [] } = useAudit();
@@ -328,6 +425,7 @@ export function SecurityPage() {
         <Col xs={24} xl={12}>
           <Space orientation="vertical" size={16} style={{ width: '100%' }}>
             <SessionsCard />
+            <ApiTokensCard />
             <AuditCard />
           </Space>
         </Col>

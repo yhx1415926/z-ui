@@ -30,7 +30,7 @@ import {
 } from '@z-ui/shared';
 import { patch, post } from '../api/client.ts';
 import { useAction } from '../api/hooks.ts';
-import { cardLabel, useAccountOptions, useLookups } from '../lib/format.ts';
+import { searchable, useAccountOptions, useCardOptions, useLookups } from '../lib/format.ts';
 import { BankCard } from './BankCard.tsx';
 import { CustomFieldInputs } from './CustomFields.tsx';
 import { MoneyInput } from './Money.tsx';
@@ -148,14 +148,24 @@ export function CardModal({
   const notOwn = useCallback((a: AccountDto) => a.id !== v?.accountId, [v?.accountId]);
   const autopayOptions = useAccountOptions(notOwn);
   const autopayAccount = v?.autopayAccountId ? L.acc.get(v.autopayAccountId) : undefined;
+  // Parent of a virtual card: a live physical card (archived/closed ones only when already linked),
+  // the card's own account first.
+  const parentFilter = useCallback(
+    (c: CardDto) => c.form === 'physical' && c.id !== editing?.id && (c.id === editing?.parentCardId || (!c.archived && c.status !== 'closed')),
+    [editing?.id, editing?.parentCardId],
+  );
+  const allParents = useCardOptions(parentFilter, editing?.parentCardId);
   const parentOptions = useMemo(() => {
-    const physical = L.cards.filter((c) => c.form === 'physical' && c.status !== 'closed' && c.id !== editing?.id);
-    const sameAccount = physical.filter((c) => c.accountId === v?.accountId);
-    return (sameAccount.length ? sameAccount : physical).map((c) => ({ value: c.id, label: cardLabel(c) }));
-  }, [L.cards, v?.accountId, editing?.id]);
+    const own = allParents.filter((g) => g.options.some((o) => L.card.get(o.value)?.accountId === v?.accountId));
+    return own.length ? [...own, ...allParents.filter((g) => !own.includes(g))] : allParents;
+  }, [allParents, L.card, v?.accountId]);
+  // A virtual card under a physical card is billed on the parent's statement.
+  const billedOnParent = isVirtual && !!v?.parentCardId;
 
   const save = useAction(async (f: CardFormValues) => {
     const exp = f.expiry ? parseExpiry(f.expiry) : null;
+    // Credit cards have their own statement unless they are virtual cards under a physical card.
+    const ownBill = f.funding === 'credit' && !(f.form === 'virtual' && f.parentCardId);
     const body: Record<string, unknown> = {
       accountId: f.accountId,
       form: f.form,
@@ -170,11 +180,11 @@ export function CardModal({
       holderName: f.holderName || null,
       expMonth: exp?.month ?? null,
       expYear: exp?.year ?? null,
-      statementDay: f.funding === 'credit' ? (f.statementDay ?? null) : null,
-      dueDay: f.funding === 'credit' ? (f.dueDay ?? null) : null,
-      autopayAccountId: f.funding === 'credit' ? (f.autopayAccountId ?? null) : null,
-      autopayCurrency: f.funding === 'credit' && f.autopayAccountId ? (f.autopayCurrency ?? null) : null,
-      autopayMode: f.funding === 'credit' && f.autopayAccountId ? (f.autopayMode ?? 'full') : null,
+      statementDay: ownBill ? (f.statementDay ?? null) : null,
+      dueDay: ownBill ? (f.dueDay ?? null) : null,
+      autopayAccountId: ownBill ? (f.autopayAccountId ?? null) : null,
+      autopayCurrency: ownBill && f.autopayAccountId ? (f.autopayCurrency ?? null) : null,
+      autopayMode: ownBill && f.autopayAccountId ? (f.autopayMode ?? 'full') : null,
       theme: f.theme,
       note: f.note || null,
       extra: f.extra ?? {},
@@ -226,7 +236,7 @@ export function CardModal({
         <Row gutter={12}>
           <Col span={14}>
             <Form.Item name="accountId" label={t('card.account')} rules={[{ required: true }]}>
-              <Select options={accountOptions} showSearch={{ optionFilterProp: 'label' }} />
+              <Select options={accountOptions} {...searchable} />
             </Form.Item>
           </Col>
           <Col span={10}>
@@ -348,7 +358,7 @@ export function CardModal({
             <Row gutter={12}>
               <Col span={12}>
                 <Form.Item name="parentCardId" label={t('card.parent')}>
-                  <Select allowClear options={parentOptions} placeholder={t('common.optional')} />
+                  <Select allowClear {...searchable} popupMatchSelectWidth={false} options={parentOptions} placeholder={t('common.optional')} />
                 </Form.Item>
               </Col>
               <Col span={12}>
@@ -376,7 +386,12 @@ export function CardModal({
             </Row>
           </>
         )}
-        {v?.funding === 'credit' && (
+        {v?.funding === 'credit' && billedOnParent && (
+          <div className="muted" style={{ fontSize: 12, margin: '-8px 0 16px' }}>
+            {t('card.billedOnParent')}
+          </div>
+        )}
+        {v?.funding === 'credit' && !billedOnParent && (
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item name="statementDay" label={t('card.statementDay')}>
@@ -390,7 +405,7 @@ export function CardModal({
             </Col>
           </Row>
         )}
-        {v?.funding === 'credit' && (
+        {v?.funding === 'credit' && !billedOnParent && (
           <>
             <Form.Item label={t('autopay.title')} htmlFor="autopayAccountId" extra={t('autopay.hint')} style={{ marginBottom: v.autopayAccountId ? 8 : undefined }}>
               <Space.Compact block>
@@ -399,7 +414,7 @@ export function CardModal({
                     allowClear
                     placeholder={t('autopay.off')}
                     options={autopayOptions}
-                    showSearch={{ optionFilterProp: 'label' }}
+                    {...searchable}
                     onChange={() => form.setFieldValue('autopayCurrency', null)}
                   />
                 </Form.Item>

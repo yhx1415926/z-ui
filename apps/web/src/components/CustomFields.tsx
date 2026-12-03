@@ -4,7 +4,7 @@ import { useMemo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { fieldsFor, type CustomField, type CustomFieldEntity } from '@z-ui/shared';
 import { useConfig } from '../api/hooks.ts';
-import { useMoney } from '../lib/format.ts';
+import { searchable, useMoney } from '../lib/format.ts';
 import { MoneyInput } from './Money.tsx';
 
 /**
@@ -24,6 +24,7 @@ function MoneyFieldInput({ id, value, onChange }: { id?: string; value?: { amoun
     <Space.Compact block>
       <Select
         style={{ width: 96 }}
+        {...searchable}
         value={currency}
         options={cfg?.currencies.map((c) => ({ value: c.code, label: c.code }))}
         onChange={(cur) => onChange?.(value ? { ...value, currency: cur } : null)}
@@ -51,9 +52,9 @@ function inputFor(field: CustomField): ReactNode {
     case 'number':
       return <InputNumber style={{ width: '100%' }} />;
     case 'select':
-      return <Select allowClear options={options} />;
+      return <Select allowClear {...searchable} options={options} />;
     case 'multiselect':
-      return <Select mode="multiple" allowClear options={options} />;
+      return <Select mode="multiple" allowClear {...searchable} options={options} />;
     case 'date':
       return <DateFieldInput />;
     case 'boolean':

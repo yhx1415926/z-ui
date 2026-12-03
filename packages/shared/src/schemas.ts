@@ -120,6 +120,16 @@ const accountCurrencies = z
   .max(30)
   .refine((list) => new Set(list.map((c) => c.currency)).size === list.length, 'duplicate currency');
 
+export const taxRegionSchema = z.string().regex(/^[A-Z]{2,8}$/);
+
+/** What a new transaction on the account starts with (category, tags, sales tax region). */
+export const txDefaultsSchema = z.object({
+  categoryId: idSchema.nullish(),
+  tagIds: z.array(idSchema).max(20).optional(),
+  /** '' = no sales tax on this account; null = the app's default region. */
+  taxRegion: z.union([taxRegionSchema, z.literal('')]).nullish(),
+});
+
 export const accountSchema = z.object({
   institutionId: idSchema,
   name,
@@ -133,6 +143,7 @@ export const accountSchema = z.object({
   extra: extraSchema.optional(),
   sort: z.number().int().optional(),
   archived: z.boolean().optional(),
+  txDefaults: txDefaultsSchema.nullish(),
 });
 export const accountPatchSchema = accountSchema.partial();
 
@@ -241,6 +252,9 @@ export const transactionSchema = z.discriminatedUnion('type', [
       /** Foreign-currency charge, e.g. USD 20.00 paid from a CNY-only wallet. */
       originalCurrency: currencyCodeSchema.nullish(),
       originalAmount: positiveMinorSchema.nullish(),
+      /** Expenses: sales tax contained in the amount, and the region it was charged in. */
+      taxAmount: minorSchema.refine((n) => n >= 0, 'must be ≥ 0').nullish(),
+      taxRegion: taxRegionSchema.nullish(),
       ...txCommon,
     })
     .refine((v) => v.amount || (v.originalAmount && v.originalCurrency), { message: 'amount required', path: ['amount'] }),
@@ -311,6 +325,17 @@ const billFields = {
   remindDaysBefore: z.number().int().min(0).max(60).default(3),
   active: z.boolean().default(true),
   note: optText(2000),
+  /** Introductory prices: the first `count` charges cost `amount` (0 = free trial), in order. */
+  phases: z
+    .array(z.object({ count: z.number().int().min(1).max(120), amount: minorSchema.refine((n) => n >= 0, 'must be ≥ 0') }))
+    .max(6)
+    .nullish(),
+  /** Remind me to cancel before the first regular-price charge. */
+  cancelAfterTrial: z.boolean().optional(),
+  /** Finished: folded away in the list, no more due dates. */
+  done: z.boolean().optional(),
+  /** Sales tax region of the charges (USD bills). */
+  taxRegion: taxRegionSchema.nullish(),
 };
 export const billSchema = z
   .object({ ...billFields, pastPolicy: z.enum(PAST_POLICIES).default('record') })

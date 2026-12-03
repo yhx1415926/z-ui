@@ -12,7 +12,7 @@ import { readSummaryCurrency, useDecimals, useLocale, useLookups, useMoney } fro
 
 const INVEST_KEY = 'zui-stats-invest';
 const ALL = '__all';
-
+type Unit = 'month' | 'day';
 
 
 type Preset = 'thisMonth' | 'last3' | 'last12' | 'thisYear' | 'lastYear';
@@ -43,6 +43,9 @@ export function StatsPage() {
 
   const [preset, setPreset] = useState<Preset | null>('last12');
   const [range, setRange] = useState<[Dayjs, Dayjs]>(() => presetRange('last12'));
+  // Pick whole months (default) or exact days; the statistics always start on the first day picked.
+  const [unit, setUnit] = useState<Unit>('month');
+  const days = range[1].diff(range[0], 'day') + 1;
   const [institutionId, setInstitutionId] = useState<string | undefined>();
   const [currency, setCurrency] = useState<string | undefined>();
   const [monthView, setMonthView] = useState<'chart' | 'table'>('chart');
@@ -90,18 +93,23 @@ export function StatsPage() {
     [data, locale],
   );
 
+  const from = range[0].format('YYYY-MM-DD');
+  const to = range[1].format('YYYY-MM-DD');
+  /** Tooltip title of a month column: the days of it inside the range when it is cut. */
+  const monthTitle = (month: string) => {
+    const start = `${month}-01` < from ? from : `${month}-01`;
+    const endOfMonth = dayjs(`${month}-01`).endOf('month').format('YYYY-MM-DD');
+    const end = endOfMonth > to ? to : endOfMonth;
+    return start.endsWith('-01') && end === endOfMonth ? month : `${start} ~ ${end}`;
+  };
+
   const catRows: RankRow[] = (data?.byCategory ?? []).map((r) => {
     const c = r.categoryId ? L.cat.get(r.categoryId) : undefined;
     const name = r.categoryId === INVEST_CATEGORY ? t('stats.investLoss') : (c?.name ?? t('stats.uncategorized'));
     return {
       key: r.categoryId ?? '__none',
       text: name,
-      label: (
-        <span className="viz-cat">
-          <i className="viz-cat-dot" style={{ background: c?.color ?? 'var(--ant-color-text-quaternary)' }} />
-          {name}
-        </span>
-      ),
+      label: name,
       values: { expense: r.amount },
       hint: `${t('stats.count')} ${r.count}`,
     };
@@ -121,7 +129,7 @@ export function StatsPage() {
     return { key: r.institutionId, text: name, label: name, values: { income: r.income, expense: r.expense } };
   });
 
-  const totals = data?.totals ?? { income: 0, expense: 0, count: 0 };
+  const totals = data?.totals ?? { income: 0, expense: 0, count: 0, tax: 0 };
   const net = totals.income - totals.expense;
   const empty = data && totals.count === 0 && !data.stockFlows;
   // Stock money in/out, in the paying accounts: sells in (slot 1), buys out (slot 2).
@@ -144,16 +152,31 @@ export function StatsPage() {
         }}
         options={PRESETS.map((p) => ({ value: p, label: t(`stats.${p}`) }))}
       />
+      <Segmented
+          value={unit}
+          onChange={(u) => {
+            setUnit(u as Unit);
+            // Back to whole months: the picked days widen to their months.
+            if (u === 'month') setRange(([a, b]) => [a.startOf('month'), b.endOf('month')]);
+          }}
+          options={[
+            { value: 'month', label: t('stats.byMonth') },
+            { value: 'day', label: t('stats.byDay') },
+          ]}
+        />
       <DatePicker.RangePicker
-        picker="month"
+        picker={unit === 'month' ? 'month' : 'date'}
+        format={unit === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD'}
+        placeholder={unit === 'month' ? [t('stats.startMonth'), t('stats.endMonth')] : [t('stats.startDay'), t('stats.endDay')]}
         allowClear={false}
         value={range}
         onChange={(v) => {
           if (!v?.[0] || !v[1]) return;
           setPreset(null);
-          setRange([v[0].startOf('month'), v[1].endOf('month')]);
+          setRange(unit === 'month' ? [v[0].startOf('month'), v[1].endOf('month')] : [v[0].startOf('day'), v[1].endOf('day')]);
         }}
       />
+      <span className="muted range-summary">{t('stats.rangeSummary', { from, to, n: days })}</span>
       <Select
         allowClear
         style={{ minWidth: 160 }}
@@ -217,6 +240,11 @@ export function StatsPage() {
               </Card>
             </Col>
           </Row>
+          {totals.tax > 0 && (
+            <div className="muted" style={{ fontSize: 12, marginTop: -8 }}>
+              {t('stats.taxLine', { tax: fmt(totals.tax) })}
+            </div>
+          )}
           {data?.invest && (
             <div className="muted" style={{ fontSize: 12, marginTop: -8 }}>
               {t('stats.investLine', { gain: fmt(data.invest.gain), loss: fmt(data.invest.loss), n: data.invest.sells })}
@@ -246,7 +274,7 @@ export function StatsPage() {
                   value={(d, k) => d[k as 'income' | 'expense']}
                   format={fmt}
                   formatAxis={compact}
-                  title={(d) => dayjs(`${d.month}-01`).format('YYYY-MM')}
+                  title={(d) => monthTitle(d.month)}
                 />
               </div>
             ) : (
@@ -257,7 +285,7 @@ export function StatsPage() {
                 scroll={{ y: 320 }}
                 dataSource={[...months].reverse()}
                 columns={[
-                  { title: t('stats.month'), dataIndex: 'month' },
+                  { title: t('stats.month'), dataIndex: 'month', render: (m: string) => monthTitle(m) },
                   { title: t('stats.income'), dataIndex: 'income', align: 'right', render: (v: number) => <span className="num">{fmt(v)}</span> },
                   { title: t('stats.expense'), dataIndex: 'expense', align: 'right', render: (v: number) => <span className="num">{fmt(v)}</span> },
                   {
@@ -276,7 +304,7 @@ export function StatsPage() {
               <Card title={t('stats.byCategory')} className="fill-card">
                 {catRows.length ? (
                   <div className={stale}>
-                    <RankBars rows={catRows} series={[expense]} format={fmt} total={totals.expense} otherLabel={t('stats.other')} />
+                    <RankBars rows={catRows} series={[expense]} format={fmt} total={totals.expense} otherLabel={t('stats.other')} colorize />
                   </div>
                 ) : (
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -287,7 +315,7 @@ export function StatsPage() {
               <Card title={t('stats.byTag')} className="fill-card">
                 {tagRows.length ? (
                   <div className={stale}>
-                    <RankBars rows={tagRows} series={[expense]} format={fmt} total={totals.expense} otherLabel={t('stats.other')} />
+                    <RankBars rows={tagRows} series={[expense]} format={fmt} total={totals.expense} otherLabel={t('stats.other')} colorize />
                   </div>
                 ) : (
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('stats.noTags')} />
@@ -299,7 +327,14 @@ export function StatsPage() {
                 {instRows.length ? (
                   <div className={stale}>
                     <Legend series={[income, expense]} />
-                    <RankBars rows={instRows} series={[income, expense]} format={fmt} otherLabel={t('stats.other')} />
+                    <RankBars
+                      rows={instRows}
+                      series={[income, expense]}
+                      format={fmt}
+                      otherLabel={t('stats.other')}
+                      formatAxis={compact}
+                      average={{ value: instRows.length ? instRows.reduce((a, r) => a + (r.values.expense ?? 0), 0) / instRows.length : 0, label: t('stats.avgExpense') }}
+                    />
                   </div>
                 ) : (
                   <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -326,7 +361,7 @@ export function StatsPage() {
                       value={(d, k) => d[k as 'sell' | 'buy']}
                       format={fmt}
                       formatAxis={compact}
-                      title={(d) => dayjs(`${d.month}-01`).format('YYYY-MM')}
+                      title={(d) => monthTitle(d.month)}
                       height={200}
                     />
                     {flowRows.length > 1 && (

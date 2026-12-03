@@ -3,6 +3,9 @@ import { App } from 'antd';
 import { useTranslation } from 'react-i18next';
 import type {
   AccountDto,
+  ApiTokenDto,
+  ImportBatchDto,
+  ImportListDto,
   AppConfig,
   AuditDto,
   BillDto,
@@ -111,12 +114,30 @@ export const useChart = (symbol: string | null) =>
 export const useAlerts = () => useQuery({ queryKey: ['alerts'], queryFn: () => get<PriceAlertDto[]>('/watch/alerts') });
 export const useNotify = () => useQuery({ queryKey: ['notify'], queryFn: () => get<NotifyDto>('/notify') });
 
+export const useApiTokens = () => useQuery({ queryKey: ['tokens'], queryFn: () => get<ApiTokenDto[]>('/tokens') });
+
+/** Import batches; polls while Codex has work so the page updates when the draft arrives. */
+export const useImports = () =>
+  useQuery({
+    queryKey: ['imports'],
+    queryFn: () => get<ImportListDto>('/imports'),
+    refetchInterval: (q) => (q.state.data?.items.some((b) => b.status === 'queued' || b.status === 'working') ? 3000 : 30_000),
+  });
+export const useImport = (id: string | null) =>
+  useQuery({
+    queryKey: ['import', id],
+    queryFn: () => get<ImportBatchDto>(`/imports/${id}`),
+    enabled: !!id,
+    staleTime: 0,
+    refetchInterval: (q) => (q.state.data && (q.state.data.status === 'queued' || q.state.data.status === 'working') ? 3000 : false),
+  });
+
 export const useRecoveryCount = () =>
   useQuery({ queryKey: ['recovery'], queryFn: () => get<{ remaining: number }>('/auth/recovery-codes') });
 
 /** Ledger data is interconnected (balances, dashboard, reminders), so mutations refresh it all. */
 export function invalidateLedger(qc: QueryClient) {
-  return qc.invalidateQueries({ predicate: (q) => !['me', 'config', 'passkeys', 'sessions', 'audit', 'bin', 'bin-meta', 'chart', 'notify'].includes(q.queryKey[0] as string) });
+  return qc.invalidateQueries({ predicate: (q) => !['me', 'config', 'passkeys', 'sessions', 'audit', 'bin', 'bin-meta', 'chart', 'notify', 'tokens', 'import'].includes(q.queryKey[0] as string) });
 }
 
 /** Mutation with toast feedback and ledger refresh. */

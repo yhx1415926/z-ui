@@ -489,6 +489,31 @@ function CurrenciesTab({ draft, setDraft }: { draft: AppConfig; setDraft: (c: Ap
           />
         </Card>
       </Col>
+      <Col xs={24} xl={13}>
+        <Card title={t('tax.title')} extra={<span className="muted" style={{ fontSize: 12 }}>{t('tax.settingsHint')}</span>}>
+          <Form layout="inline" style={{ marginBottom: 12 }}>
+            <Form.Item label={t('tax.defaultRegion')}>
+              <Select
+                style={{ width: 220 }}
+                value={draft.tax.defaultRegion ?? ''}
+                onChange={(v) => setDraft({ ...draft, tax: { ...draft.tax, defaultRegion: v || null } })}
+                options={[{ value: '', label: t('tax.none') }, ...draft.tax.regions.map((r) => ({ value: r.code, label: `${r.code} · ${r.name}` }))]}
+              />
+            </Form.Item>
+          </Form>
+          <ListEditor
+            items={draft.tax.regions}
+            onChange={(regions) => setDraft({ ...draft, tax: { ...draft.tax, regions } })}
+            blank={{ code: '', name: '', rate: 0 }}
+            addLabel={t('tax.addRegion')}
+            columns={[
+              { key: 'code', title: t('settings.code'), width: 90, render: (v, set) => <Input size="small" maxLength={8} value={String(v)} onChange={(e) => set(e.target.value.toUpperCase())} /> },
+              { key: 'name', title: t('common.name') },
+              { key: 'rate', title: t('tax.rate'), width: 110, render: (v, set) => <InputNumber size="small" min={0} max={30} step={0.001} value={Number(v)} suffix="%" onChange={(n) => set(n ?? 0)} /> },
+            ]}
+          />
+        </Card>
+      </Col>
     </Row>
   );
 }

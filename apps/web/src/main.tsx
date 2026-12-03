@@ -25,6 +25,7 @@ const SecurityPage = lazy(() => import('./pages/SecurityPage.tsx').then((m) => (
 const StatsPage = lazy(() => import('./pages/StatsPage.tsx').then((m) => ({ default: m.StatsPage })));
 const InvestPage = lazy(() => import('./pages/InvestPage.tsx').then((m) => ({ default: m.InvestPage })));
 const FxPage = lazy(() => import('./pages/FxPage.tsx').then((m) => ({ default: m.FxPage })));
+const ImportPage = lazy(() => import('./pages/ImportPage.tsx').then((m) => ({ default: m.ImportPage })));
 const NotifyPage = lazy(() => import('./pages/NotifyPage.tsx').then((m) => ({ default: m.NotifyPage })));
 
 const standalone = (node: ReactNode) => <Suspense fallback={<FullPageSpin />}>{node}</Suspense>;
@@ -49,6 +50,7 @@ const router = createBrowserRouter([
       { path: 'accounts', element: <AccountsPage /> },
       { path: 'cards', element: <CardsPage /> },
       { path: 'transactions', element: <TransactionsPage /> },
+      { path: 'import', element: <ImportPage /> },
       { path: 'bills', element: <BillsPage /> },
       { path: 'statements', element: <StatementsPage /> },
       { path: 'settings', element: <SettingsPage /> },

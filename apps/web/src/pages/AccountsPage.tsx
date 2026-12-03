@@ -3,7 +3,9 @@ import {
   App,
   Button,
   Card,
+  Checkbox,
   Col,
+  Collapse,
   ColorPicker,
   DatePicker,
   Descriptions,
@@ -29,7 +31,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
-import { ACCOUNT_TYPES, INSTITUTION_TYPES, type AccountDto, type InstitutionDto, type TransactionDto } from '@z-ui/shared';
+import { ACCOUNT_TYPES, HIDDEN_TAG, INSTITUTION_TYPES, type AccountDto, type InstitutionDto, type TransactionDto } from '@z-ui/shared';
 import { del, patch, post } from '../api/client.ts';
 import { useAccounts, useAction, useConfig, useInstitutions, useTransactions } from '../api/hooks.ts';
 import { CreditUsage, InvestmentLine } from '../components/AccountExtras.tsx';
@@ -40,7 +42,8 @@ import { MoneyInput, MoneyText } from '../components/Money.tsx';
 import { TransactionModal } from '../components/TransactionModal.tsx';
 import { TxRow } from '../components/TxRow.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
-import { colorFor, initials, useCountry, useLookups, visibleBalances } from '../lib/format.ts';
+import { colorFor, initials, searchable, useCountry, useLookups, visibleBalances } from '../lib/format.ts';
+import { ensureTags } from '../lib/tags.ts';
 import { orderCards } from './CardsPage.tsx';
 
 // ---------------------------------------------------------------- modals
@@ -109,9 +112,51 @@ interface CurrencyRow {
   includeInTotal: boolean;
 }
 
-interface AccountForm extends Omit<Partial<AccountDto>, 'openingDate' | 'currencies'> {
+interface AccountForm extends Omit<Partial<AccountDto>, 'openingDate' | 'currencies' | 'txDefaults'> {
   openingDate?: Dayjs;
   currencies?: CurrencyRow[];
+  txDefaults?: { categoryId?: string | null; tagIds?: string[]; taxRegion?: string };
+}
+
+/** Folded section: what new transactions in this account start with. */
+function TxDefaultsFields() {
+  const { t } = useTranslation();
+  const { data: cfg } = useConfig();
+  const L = useLookups();
+  const form = Form.useFormInstance<AccountForm>();
+  const tagIds = (Form.useWatch(['txDefaults', 'tagIds'], form) ?? []) as string[];
+  const hiddenTag = L.tags.find((tg) => tg.name.toLowerCase() === HIDDEN_TAG);
+  const isHidden = (x: string) => x === hiddenTag?.id || x.toLowerCase() === HIDDEN_TAG;
+  return (
+    <>
+      <Row gutter={12}>
+        <Col span={12}>
+          <Form.Item name={['txDefaults', 'categoryId']} label={t('tx.category')}>
+            <Select
+              allowClear
+              {...searchable}
+              placeholder={t('common.optional')}
+              options={L.categories.filter((c) => !c.archived).map((c) => ({ value: c.id, label: `${c.name} · ${t(`tx.types.${c.kind}`)}` }))}
+            />
+          </Form.Item>
+        </Col>
+        <Col span={12}>
+          <Form.Item name={['txDefaults', 'taxRegion']} label={t('tax.region')}>
+            <Select allowClear placeholder={t('tax.useDefault')} options={[{ value: '', label: t('tax.none') }, ...(cfg?.tax.regions ?? []).map((r) => ({ value: r.code, label: `${r.code} · ${r.rate}%` }))]} />
+          </Form.Item>
+        </Col>
+      </Row>
+      <Form.Item name={['txDefaults', 'tagIds']} label={t('tx.tags')} style={{ marginBottom: 4 }}>
+        <Select mode="tags" {...searchable} options={L.tags.map((tg) => ({ value: tg.id, label: tg.name }))} tokenSeparators={[',', '，']} />
+      </Form.Item>
+      <Checkbox
+        checked={tagIds.some(isHidden)}
+        onChange={(e) => form.setFieldValue(['txDefaults', 'tagIds'], e.target.checked ? [...tagIds, hiddenTag?.id ?? HIDDEN_TAG] : tagIds.filter((x) => !isHidden(x)))}
+      >
+        {t('tx.markHidden')}
+      </Checkbox>
+    </>
+  );
 }
 
 /** One row per currency held: currency, opening balance, "count in totals". The first row is primary. */
@@ -171,6 +216,7 @@ function AccountModal({ open, editing, institutionId, onClose }: { open: boolean
   const { t } = useTranslation();
   const { data: cfg } = useConfig();
   const { data: institutions = [] } = useInstitutions();
+  const L = useLookups();
   const [form] = Form.useForm<AccountForm>();
   const type = Form.useWatch('type', form);
   const currencies = (Form.useWatch('currencies', form) ?? []) as CurrencyRow[];
@@ -189,6 +235,11 @@ function AccountModal({ open, editing, institutionId, onClose }: { open: boolean
                 balanceDate: balanceDate ? dayjs(balanceDate) : null,
                 includeInTotal,
               })),
+              txDefaults: {
+                categoryId: editing.txDefaults?.categoryId ?? undefined,
+                tagIds: editing.txDefaults?.tagIds ?? [],
+                taxRegion: editing.txDefaults?.taxRegion ?? undefined,
+              },
             }
           : {
               institutionId,
@@ -207,6 +258,12 @@ function AccountModal({ open, editing, institutionId, onClose }: { open: boolean
       currencies: v.currencies?.map((c) => ({ ...c, balanceDate: c.balanceDate ? c.balanceDate.format('YYYY-MM-DD') : null })),
       creditLimit: v.type === 'credit' ? (v.creditLimit ?? null) : null,
       numberLast4: v.numberLast4 || null,
+      txDefaults: {
+        categoryId: v.txDefaults?.categoryId || null,
+        tagIds: await ensureTags(v.txDefaults?.tagIds, L.tags),
+        // undefined = the app's default region; '' = no sales tax.
+        taxRegion: v.txDefaults?.taxRegion ?? null,
+      },
     };
     if (editing) await patch(`/accounts/${editing.id}`, body);
     else await post('/accounts', body);
@@ -218,7 +275,7 @@ function AccountModal({ open, editing, institutionId, onClose }: { open: boolean
         <Row gutter={12}>
           <Col span={12}>
             <Form.Item name="institutionId" label={t('account.institution')} rules={[{ required: true }]}>
-              <Select options={institutions.filter((i) => !i.archived).map((i) => ({ value: i.id, label: i.name }))} />
+              <Select {...searchable} options={institutions.filter((i) => !i.archived).map((i) => ({ value: i.id, label: i.name }))} />
             </Form.Item>
           </Col>
           <Col span={12}>
@@ -255,6 +312,13 @@ function AccountModal({ open, editing, institutionId, onClose }: { open: boolean
           <Input.TextArea autoSize={{ minRows: 1, maxRows: 4 }} />
         </Form.Item>
         <CustomFieldInputs entity="account" />
+        <Collapse
+          ghost
+          size="small"
+          className="form-more"
+          defaultActiveKey={editing?.txDefaults ? ['tx'] : []}
+          items={[{ key: 'tx', forceRender: true, label: <span className="muted">{t('account.txDefaults')}</span>, children: <TxDefaultsFields /> }]}
+        />
       </Form>
     </Modal>
   );

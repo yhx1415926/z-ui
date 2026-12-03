@@ -57,7 +57,7 @@ export function summarizeConfigChange(prev: AppConfig, next: AppConfig): string 
     }
     for (const [k, f] of before) if (!after.has(k)) parts.push(`remove ${entity} field ${f.label}`);
   }
-  for (const section of ['app', 'currencies', 'countries', 'defaultCategories', 'reminders'] as const) {
+  for (const section of ['app', 'currencies', 'countries', 'defaultCategories', 'reminders', 'tax'] as const) {
     if (JSON.stringify(prev[section]) !== JSON.stringify(next[section])) parts.push(`update ${section}`);
   }
   if (parts.length === 0) return 'no changes';

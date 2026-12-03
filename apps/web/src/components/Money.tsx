@@ -79,6 +79,8 @@ export function TxExtras({ tx }: { tx: TransactionDto }) {
       ) ?? '',
     );
   }
+  // Sales tax inside an expense: "含税 $0.82 · NY".
+  if (tx.taxAmount) lines.push(t('tax.short', { amount: money(tx.taxAmount, tx.currency), region: tx.taxRegion ?? '' }).replace(/ · $/, ''));
   const shown = lines.filter(Boolean);
   if (!shown.length) return null;
   return (
@@ -103,6 +105,7 @@ export function MoneyInput({
   placeholder,
   autoFocus,
   style,
+  disabled,
 }: {
   /** Injected by Form.Item so the label points at the input. */
   id?: string;
@@ -113,6 +116,7 @@ export function MoneyInput({
   placeholder?: string;
   autoFocus?: boolean;
   style?: CSSProperties;
+  disabled?: boolean;
 }) {
   const decimals = useDecimals()(currency);
   const [text, setText] = useState<string | null>(value === null || value === undefined ? null : fromMinor(value, decimals));
@@ -136,6 +140,7 @@ export function MoneyInput({
       style={{ width: '100%', ...style }}
       placeholder={placeholder}
       autoFocus={autoFocus}
+      disabled={disabled}
       suffix={<span className="muted">{currency}</span>}
       onChange={(v) => {
         setText(v);

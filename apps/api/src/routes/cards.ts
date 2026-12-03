@@ -93,11 +93,13 @@ async function panFields(deps: Deps, cardId: string, rawPan: string) {
 }
 
 /** A virtual card's parent must be another card of the same user (not itself, not a virtual card). */
-async function checkParent(db: DB, userId: string, parentId: string | null | undefined, selfId?: string) {
+async function checkParent(db: DB, userId: string, parentId: string | null | undefined, selfId?: string, currentParentId?: string | null) {
   if (!parentId) return null;
   if (parentId === selfId) fail(400, 'a card cannot be its own parent', 'BAD_PARENT');
   const parent = await ownCard(db, userId, parentId);
   if (parent.form === 'virtual') fail(400, 'virtual cards cannot have virtual children', 'BAD_PARENT');
+  // Archived or closed cards can't take new virtual cards (an existing link is kept).
+  if ((parent.archived || parent.status === 'closed') && parent.id !== currentParentId) fail(400, 'the parent card is archived or closed', 'BAD_PARENT');
   return parent.id;
 }
 
@@ -206,7 +208,7 @@ export const cardRoutes = new Hono<AppBindings>()
         ? { parentCardId: null }
         : parentCardId === undefined
           ? {}
-          : { parentCardId: await checkParent(db, userId, parentCardId, cur.id) };
+          : { parentCardId: await checkParent(db, userId, parentCardId, cur.id, cur.parentCardId) };
     // The public BIN record is only kept while it describes the card's current BIN.
     const nextBin = (panUpdate as { bin?: string }).bin ?? (fields.bin !== undefined ? fields.bin : cur.bin);
     const info = binInfo !== undefined ? binInfo : (cur.binInfo as Record<string, string> | null);

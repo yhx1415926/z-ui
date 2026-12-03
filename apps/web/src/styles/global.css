@@ -11,6 +11,14 @@
   /* Chart series (validated categorical slots 1–2, separate dark steps). */
   --viz-1: #2a78d6;
   --viz-2: #eb6834;
+  /* Slots 3–8 for ranked shares (validated in this order in both themes), muted = the small rest. */
+  --viz-3: #1baf7a;
+  --viz-4: #eda100;
+  --viz-5: #e87ba4;
+  --viz-6: #008300;
+  --viz-7: #6250d6;
+  --viz-8: #e34948;
+  --viz-muted: #b9b8b2;
   --viz-grid: #ecebe8;
   --viz-axis: #c9c8c3;
 }
@@ -21,6 +29,13 @@ html[data-theme='dark'] {
   --expense: #ff7875;
   --viz-1: #3987e5;
   --viz-2: #d95926;
+  --viz-3: #199e70;
+  --viz-4: #c98500;
+  --viz-5: #d55181;
+  --viz-6: #008300;
+  --viz-7: #9085e9;
+  --viz-8: #e66767;
+  --viz-muted: #5c5e66;
   --viz-grid: #30323a;
   --viz-axis: #4a4d57;
 }
@@ -31,6 +46,13 @@ html[data-theme='ultra-dark'] {
   --expense: #ff7875;
   --viz-1: #3987e5;
   --viz-2: #d95926;
+  --viz-3: #199e70;
+  --viz-4: #c98500;
+  --viz-5: #d55181;
+  --viz-6: #008300;
+  --viz-7: #9085e9;
+  --viz-8: #e66767;
+  --viz-muted: #5c5e66;
   --viz-grid: #1f1f24;
   --viz-axis: #3a3a42;
 }
@@ -1137,6 +1159,66 @@ html[data-theme='light'] .login-blob {
   flex: 1;
   min-width: 0;
   height: 10px;
+  position: relative;
+}
+.viz-rank-track > .viz-rank-bar {
+  position: relative;
+}
+/* Scale: reference lines at round values (and a dashed average), labelled above the rows. */
+.viz-rank.has-scale .viz-rank-value {
+  width: 104px;
+  min-width: 104px;
+}
+.viz-rank.has-scale .viz-rank-track {
+  height: 14px;
+  display: flex;
+  align-items: center;
+}
+.viz-ref {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 0;
+  border-left: 1px solid var(--viz-grid);
+  pointer-events: none;
+}
+.viz-ref-avg {
+  border-left: 1px dashed var(--ant-color-text-tertiary);
+}
+.viz-rank-axis {
+  padding-top: 0;
+  padding-bottom: 0;
+}
+.viz-rank-axis .viz-rank-track {
+  height: 16px;
+}
+.viz-ref-label {
+  color: var(--ant-color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  font-size: 11px;
+  white-space: nowrap;
+  line-height: 16px;
+}
+.viz-rank-label .viz-swatch {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: -1px;
+}
+.viz-rank-note {
+  font-size: 12px;
+  padding: 6px 6px 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.viz-avgkey {
+  display: inline-block;
+  width: 0;
+  height: 12px;
+  border-left: 1px dashed var(--ant-color-text-tertiary);
 }
 .viz-cat {
   display: inline-flex;
@@ -1562,4 +1644,113 @@ html[data-theme='light'] .login-blob {
 .bank-card .card-sign-code {
   font-weight: 600;
   letter-spacing: 0.12em;
+}
+
+/* Folded "more options" section inside modal forms. */
+.form-more {
+  margin: -4px -16px 0;
+}
+.form-more .ant-collapse-header {
+  padding-inline: 16px !important;
+}
+
+/* ---------------------------------------------------------------- import (Codex) */
+
+.row-item.clickable.active {
+  background: var(--ant-color-primary-bg);
+}
+.imp-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.imp-thumb {
+  position: relative;
+  width: 64px;
+  height: 96px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--ant-color-border-secondary);
+  cursor: pointer;
+  background: var(--ant-color-fill-quaternary);
+}
+.imp-thumb img,
+.imp-thumb .ant-image,
+.imp-thumb .ant-image-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+}
+.imp-thumb-n {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+}
+.imp-thumb-x {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+  line-height: 20px;
+  padding: 0;
+}
+.imp-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.imp-flags .ant-btn {
+  padding: 0 4px;
+}
+.imp-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--ant-color-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 208px;
+}
+.imp-row-booked > td {
+  opacity: 0.55;
+}
+.imp-row-skip > td {
+  opacity: 0.45;
+}
+.imp-row-dup > td:first-child {
+  box-shadow: inset 3px 0 0 #faad14;
+}
+.imp-row-error > td {
+  background: var(--ant-color-error-bg) !important;
+}
+.imp-error {
+  color: var(--ant-color-error);
+  font-size: 12px;
+}
+.token-usage {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--ant-color-fill-quaternary);
 }
