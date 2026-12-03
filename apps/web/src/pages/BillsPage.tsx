@@ -9,6 +9,7 @@ import { del, patch, post } from '../api/client.ts';
 import { useAction, useBills, useConfig, useOccurrences } from '../api/hooks.ts';
 import { MoneyInput, MoneyText } from '../components/Money.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
+import { SectionTabs } from '../layouts/sections.tsx';
 import { cardLabel, searchable, useAccountOptions, useCardOptions, useDecimals, useFxConvert, useLookups, useMoney } from '../lib/format.ts';
 
 interface BillForm extends Omit<Partial<BillDto>, 'startDate' | 'endDate' | 'phases'> {
@@ -561,7 +562,7 @@ export function BillsPage() {
   return (
     <>
       <PageTop
-        title={t('nav.bills')}
+        title={<SectionTabs section="bills" />}
         extra={
           <Button type="primary" icon={<PlusOutlined />} onClick={() => setEdit({ open: true, editing: null })}>
             {t('bill.add')}

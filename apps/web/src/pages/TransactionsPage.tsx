@@ -10,6 +10,7 @@ import { useCustomColumns } from '../components/CustomFields.tsx';
 import { MoneyText, TxExtras } from '../components/Money.tsx';
 import { TransactionModal } from '../components/TransactionModal.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
+import { SectionTabs } from '../layouts/sections.tsx';
 import { searchable, useAccountOptions, useLookups } from '../lib/format.ts';
 
 const SHOW_HIDDEN_KEY = 'zui-tx-hidden';
@@ -128,7 +129,7 @@ export function TransactionsPage() {
   return (
     <>
       <PageTop
-        title={t('nav.transactions')}
+        title={<SectionTabs section="ledger" />}
         extra={
           <Button type="primary" icon={<PlusOutlined />} onClick={() => setModal({ open: true, editing: null })} disabled={L.accounts.length === 0}>
             {t('tx.add')}

@@ -15,6 +15,7 @@ import {
   importRowsSchema,
   importRowToInput,
   importSubmitSchema,
+  isMoveType,
   isIsoDate,
   toMinor,
   transactionSchema,
@@ -30,8 +31,8 @@ import {
 } from '@z-ui/shared';
 import { requireToken } from '../auth/apitoken.ts';
 import type { DB } from '../db/client.ts';
-import { apiTokens, importBatches, importImages, institutions, transactions, transactionTags } from '../db/schema.ts';
-import type { AppBindings } from '../env.ts';
+import { apiTokens, creditStatements, importBatches, importImages, institutions, transactions, transactionTags } from '../db/schema.ts';
+import type { AppBindings, Deps } from '../env.ts';
 import { audit } from '../lib/audit.ts';
 import { pairsOf, recalcOps } from '../lib/balances.ts';
 import { chunkRows } from '../lib/chunks.ts';
@@ -42,6 +43,19 @@ import { cachedLookups, legRows, planLegs, type TxRow } from './transactions.ts'
 
 type C = Context<AppBindings>;
 type BatchRow = typeof importBatches.$inferSelect;
+
+/** Screenshots of a batch nobody touched for this long are deleted (the draft rows stay). */
+export const IMPORT_IMAGE_TTL_MS = 30 * 86_400_000;
+
+/**
+ * Daily: delete the screenshots of batches untouched for 30 days. Images are the bulk of an
+ * import (a few hundred KB each, in D1), and a booked batch already lost its images on commit.
+ */
+export async function pruneImportImages(deps: Deps) {
+  const { db, now } = deps;
+  const stale = db.select({ id: importBatches.id }).from(importBatches).where(lt(importBatches.updatedAt, now() - IMPORT_IMAGE_TTL_MS));
+  await db.delete(importImages).where(inArray(importImages.batchId, stale));
+}
 
 /** A runner that claimed a job and went quiet loses it after this long. */
 export const IMPORT_LEASE_MS = 15 * 60_000;
@@ -249,10 +263,18 @@ export function normalizeAgentRows(input: AgentRow[], lk: Lk, defaultCurrency: s
   return input.map((r) => {
     const issues = (r.issues ?? []).map((x) => x.slice(0, 300)).slice(0, 6);
     const type = r.type;
+    const moves = isMoveType(type);
     let accountId = r.accountId && accMap.has(r.accountId) ? r.accountId : null;
     if (r.accountId && !accountId) issues.push('@unknownAccount');
     let cardId = r.cardId && cardMap.has(r.cardId) ? r.cardId : null;
     if (r.cardId && !cardId) issues.push('@unknownCard');
+    // A repayment names the credit card being paid: that is the destination, not the payer.
+    let repayTo: string | null = null;
+    if (cardId && type === 'repay') {
+      const cardAcc = cardMap.get(cardId)!.accountId;
+      if (cardAcc !== accountId) repayTo = cardAcc;
+      cardId = null;
+    }
     if (cardId && type === 'transfer') cardId = null;
     if (cardId) {
       const card = cardMap.get(cardId)!;
@@ -270,7 +292,7 @@ export function normalizeAgentRows(input: AgentRow[], lk: Lk, defaultCurrency: s
     let amountText = r.amount;
     let originalText = r.originalAmount;
     // A charge in a currency the account doesn't hold is a foreign-currency charge.
-    if (held && currency && !held.includes(currency) && type !== 'transfer') {
+    if (held && currency && !held.includes(currency) && !moves) {
       if (!originalCurrency) {
         originalCurrency = currency;
         originalText = amountText;
@@ -289,22 +311,24 @@ export function normalizeAgentRows(input: AgentRow[], lk: Lk, defaultCurrency: s
 
     let toAccountId: string | null = null;
     let toAmount: number | null = null;
-    if (type === 'transfer') {
-      toAccountId = r.toAccountId && accMap.has(r.toAccountId) ? r.toAccountId : null;
-      if (r.toAccountId && !toAccountId) issues.push('@unknownAccount');
+    if (moves) {
+      toAccountId = r.toAccountId && accMap.has(r.toAccountId) ? r.toAccountId : repayTo;
+      if (r.toAccountId && !accMap.has(r.toAccountId)) issues.push('@unknownAccount');
       const to = toAccountId ? accMap.get(toAccountId)! : null;
+      if (type === 'repay' && to && to.type !== 'credit') issues.push('@notCredit');
       if (to && to.currency !== bookedIn) toAmount = money(r.toAmount, to.currency, issues);
     }
 
     let categoryId = r.categoryId && catMap.has(r.categoryId) ? r.categoryId : null;
     if (r.categoryId && !categoryId) issues.push('@unknownCategory');
-    if (categoryId && type !== 'transfer' && catMap.get(categoryId)!.kind !== type) {
+    if (categoryId && type === 'repay') categoryId = null;
+    if (categoryId && !moves && catMap.get(categoryId)!.kind !== type) {
       issues.push('@categoryKind');
       categoryId = null;
     }
     // The account's defaults fill what the screenshot didn't say (as on the manual form).
     const defaults = acc?.txDefaults;
-    if (!categoryId && type !== 'transfer' && defaults?.categoryId && catMap.get(defaults.categoryId)?.kind === type) {
+    if (!categoryId && !moves && defaults?.categoryId && catMap.get(defaults.categoryId)?.kind === type) {
       categoryId = defaults.categoryId;
     }
     let tagIds = [...new Set((r.tagIds ?? []).filter((t) => tagSet.has(t)))];
@@ -535,8 +559,12 @@ export const importRoutes = new Hono<AppBindings>()
 
     const lk = await cachedLookups(db, userId);
     const tagSet = new Set(lk.tags.map((t) => t.id));
+    // Repayments are linked to a statement, as the 信用卡还款 page does.
+    const statements = targets.some((r) => r.type === 'repay')
+      ? await db.select().from(creditStatements).where(eq(creditStatements.userId, userId)).orderBy(desc(creditStatements.statementDate)).limit(2000)
+      : [];
     const errors: ImportCommitErrorDto[] = [];
-    const planned: { row: ImportRow; legs: Awaited<ReturnType<typeof planLegs>>; tagIds: string[] }[] = [];
+    const planned: { row: ImportRow; legs: Awaited<ReturnType<typeof planLegs>>; tagIds: string[]; statementId: string | null }[] = [];
     for (const row of targets) {
       const problems = importRowProblems(row);
       if (problems.length) {
@@ -553,8 +581,28 @@ export const importRoutes = new Hono<AppBindings>()
         errors.push({ rowId: row.id, error: 'tag not found', code: 'NOT_FOUND' });
         continue;
       }
+      let statementId: string | null = null;
+      if (row.type === 'repay' && parsed.data.type === 'transfer') {
+        const to = lk.accounts.find((a) => a.id === row.toAccountId);
+        if (to?.type !== 'credit') {
+          errors.push({ rowId: row.id, error: 'not a credit account', code: 'NOT_CREDIT' });
+          continue;
+        }
+        const cardIds = new Set(lk.cards.filter((k) => k.accountId === to.id).map((k) => k.id));
+        const st = row.statementId
+          ? statements.find((s) => s.id === row.statementId && cardIds.has(s.cardId))
+          : statements.find((s) => cardIds.has(s.cardId) && s.statementDate <= row.occurredAt!);
+        if (row.statementId && !st) {
+          errors.push({ rowId: row.id, error: 'statement not found', code: 'NOT_FOUND' });
+          continue;
+        }
+        if (st) {
+          statementId = st.id;
+          if (!parsed.data.toCurrency && st.currency) parsed.data.toCurrency = st.currency;
+        }
+      }
       try {
-        planned.push({ row, legs: await planLegs(c, parsed.data, {}, [], lk.look), tagIds });
+        planned.push({ row, legs: await planLegs(c, parsed.data, {}, [], lk.look), tagIds, statementId });
       } catch (e) {
         errors.push({ rowId: row.id, ...(await errorOf(e)) });
       }
@@ -566,7 +614,7 @@ export const importRoutes = new Hono<AppBindings>()
     const tagValues: { transactionId: string; tagId: string }[] = [];
     const bookedAs = new Map<string, string>();
     for (const p of planned) {
-      const legsRows = legRows(userId, p.legs, t);
+      const legsRows = legRows(userId, p.legs, t, p.statementId ? { statementId: p.statementId, statementLeg: 'to' } : {});
       txRows.push(...legsRows);
       for (const r of legsRows) for (const tagId of p.tagIds) tagValues.push({ transactionId: r.id, tagId });
       bookedAs.set(p.row.id, legsRows[0]!.id);
@@ -581,6 +629,8 @@ export const importRoutes = new Hono<AppBindings>()
         .update(importBatches)
         .set({ rows: nextRows, status: allDone ? 'done' : 'review', committedAt: t, updatedAt: t })
         .where(eq(importBatches.id, b.id)),
+      // Everything is booked: the screenshots have done their job (they are the bulk of D1 use).
+      ...(allDone ? [db.delete(importImages).where(eq(importImages.batchId, b.id))] : []),
     ];
     await runBatch(db, ops);
     await audit(c, 'import.commit', { batch: b.id, rows: planned.length, transactions: txRows.length });

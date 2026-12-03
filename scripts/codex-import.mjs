@@ -9,6 +9,9 @@
  * Settings, from the environment or .env.codex at the repository root (git-ignored):
  *   ZUI_URL=http://localhost:8787   # the API (local) or https://your-domain (Cloudflare)
  *   ZUI_IMPORT_TOKEN=zui_…          # 安全 → API 令牌, scope "import"
+ *   CF_ACCESS_CLIENT_ID=…           # if the site is behind Cloudflare Access: a service token
+ *   CF_ACCESS_CLIENT_SECRET=…       #   allowed by a "Service Auth" policy on /api/agent/
+ *   ZUI_POLL_MAX_SEC=60             # optional: slowest polling when idle (each poll = 1 Worker request)
  *   CODEX_MODEL=                    # optional, e.g. gpt-5.5; default = your Codex config
  *   CODEX_TIMEOUT_MIN=10            # optional
  *
@@ -32,7 +35,13 @@ const TOKEN = process.env.ZUI_IMPORT_TOKEN || '';
 const MODEL = process.env.CODEX_MODEL || '';
 const TIMEOUT_MS = Math.max(1, Number(process.env.CODEX_TIMEOUT_MIN) || 10) * 60_000;
 const ONCE = process.argv.includes('--once');
-const POLL_MS = 5_000;
+const CF_ID = process.env.CF_ACCESS_CLIENT_ID || '';
+const CF_SECRET = process.env.CF_ACCESS_CLIENT_SECRET || '';
+// Poll every 5 s right after a job, slowing down to ZUI_POLL_MAX_SEC while idle, so a runner
+// left open costs ~1,440 Worker requests a day instead of ~17,000.
+const POLL_MIN_MS = 5_000;
+const POLL_MAX_MS = Math.max(5, Number(process.env.ZUI_POLL_MAX_SEC) || 60) * 1000;
+const SECRET_ENV = ['ZUI_IMPORT_TOKEN', 'CF_ACCESS_CLIENT_ID', 'CF_ACCESS_CLIENT_SECRET'];
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 
 if (!TOKEN.startsWith('zui_')) {
@@ -46,10 +55,23 @@ const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
 async function call(method, path, body) {
   const res = await fetch(`${BASE}/api/agent${path}`, {
     method,
-    headers: { authorization: `Bearer ${TOKEN}`, ...(body !== undefined && { 'content-type': 'application/json' }) },
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      ...(CF_ID && { 'cf-access-client-id': CF_ID, 'cf-access-client-secret': CF_SECRET }),
+      ...(body !== undefined && { 'content-type': 'application/json' }),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
+    redirect: 'manual',
   });
   if (res.status === 204) return null;
+  // Cloudflare Access answers at the edge: a redirect to its login page, or 403.
+  if ((res.status >= 300 && res.status < 400) || (res.status === 403 && !(res.headers.get('content-type') ?? '').includes('json'))) {
+    const e = new Error(
+      `${method} ${path}: blocked by Cloudflare Access (${res.status}) — set CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET to a service token allowed on /api/agent/`,
+    );
+    e.status = 401;
+    throw e;
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     const e = new Error(`${method} ${path}: ${res.status} ${err.error ?? res.statusText}`);
@@ -67,7 +89,7 @@ const ROW_SCHEMA = {
   properties: {
     ref: str,
     image: { type: ['integer', 'null'] },
-    type: { type: 'string', enum: ['expense', 'income', 'transfer'] },
+    type: { type: 'string', enum: ['expense', 'income', 'transfer', 'repay'] },
     date: str,
     amount: str,
     currency: str,
@@ -109,9 +131,9 @@ function prompt(job, files) {
     `- date：YYYY-MM-DD。截图没有年份时按今天 ${job.context.today} 推断（不晚于今天）。看不清就 null。`,
     '- amount：账户实际扣款/入账的金额，正数的十进制字符串，如 "12.50"，不带货币符号；currency：这个金额的币种（三位代码，如 CNY、USD）。',
     '- 外币消费（商户标价币种 ≠ 账户币种）：originalAmount/originalCurrency 填商户标价；amount/currency 填实际扣的账户币种金额，看不到就都填 null（入账时按汇率换算）。',
-    '- type：支出 expense、收入 income；账户之间互转、信用卡还款、充值/提现 = transfer：accountId 是转出方，toAccountId 是转入方，跨币种时 toAmount 填到账金额。',
+    '- type：支出 expense、收入 income；信用卡还款 = repay：accountId 是付款账户（储蓄卡、余额等），toAccountId 是被还款的信用卡账户（type 为 credit），只认得出卡号后四位时也可以把那张信用卡填在 cardId；其他账户之间互转、充值/提现 = transfer：accountId 是转出方，toAccountId 是转入方。跨币种时 toAmount 填到账金额。',
     '- accountId / cardId / toAccountId 只能用下面 context.accounts 里的 id。按截图上的支付方式（如"招商银行信用卡(1234)"、"余额宝"）对照账户名、机构名和卡的 last4。用户说明里指定了账户时以说明为准。没有把握就填 null，并把截图上的原文写进 accountHint。',
-    '- categoryId 只能用 context.categories 里 kind 与 type 一致的 id；同一商户优先沿用 context.history 里以前用过的分类。不确定就 null。transfer 一般不填分类。',
+    '- categoryId 只能用 context.categories 里 kind 与 type 一致的 id；同一商户优先沿用 context.history 里以前用过的分类。不确定就 null。transfer 一般不填分类，repay 不填分类。',
     '- tagIds 只能用 context.tags 里的 id，通常留空（账户默认标签会自动加上）。',
     '- counterparty：商户或对方名称，简洁，去掉订单号之类的后缀。note：商品名称等有用信息，没有就 null。externalId：订单号/交易单号，看得到就填，否则 null。',
     '- confidence：对这一行的整体把握。issues：用中文简短列出不确定的地方（如"金额被遮挡"、"年份是推断的"），没有就空数组。',
@@ -142,7 +164,7 @@ function runCodex(dir, files, text) {
   if (MODEL) args.push('-m', MODEL);
   for (const f of files) args.push('-i', join(dir, f));
   const env = { ...process.env };
-  delete env.ZUI_IMPORT_TOKEN;
+  for (const k of SECRET_ENV) delete env[k];
   return new Promise((ok, fail) => {
     const child = spawn('codex', args, { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderr = '';
@@ -194,14 +216,15 @@ process.on('SIGINT', () => {
   log('stopping after the current job (Ctrl+C again to quit now)');
 });
 
-log(`Codex import runner → ${BASE}${ONCE ? ' (once)' : ''}`);
+log(`Codex import runner → ${BASE}${ONCE ? ' (once)' : ''}${CF_ID ? ' via Cloudflare Access service token' : ''}`);
+let idle = POLL_MIN_MS;
 while (!stopping) {
   let job;
   try {
     job = await call('POST', '/claim');
   } catch (e) {
     if (e.status === 401 || e.status === 403) {
-      console.error(`✗ ${e.message} — check ZUI_IMPORT_TOKEN (revoked, expired, or missing the "import" scope)`);
+      console.error(`✗ ${e.message}${/Access/.test(e.message) ? '' : ' — check ZUI_IMPORT_TOKEN (revoked, expired, or missing the "import" scope)'}`);
       process.exit(1);
     }
     log(`… ${e.message}; retrying`);
@@ -209,7 +232,12 @@ while (!stopping) {
     await new Promise((r) => setTimeout(r, 15_000));
     continue;
   }
-  if (job) await handle(job);
-  else if (ONCE) break;
-  else await new Promise((r) => setTimeout(r, POLL_MS));
+  if (job) {
+    await handle(job);
+    idle = POLL_MIN_MS;
+  } else if (ONCE) break;
+  else {
+    await new Promise((r) => setTimeout(r, idle));
+    idle = Math.min(POLL_MAX_MS, idle * 2);
+  }
 }

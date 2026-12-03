@@ -106,6 +106,7 @@ export function MoneyInput({
   autoFocus,
   style,
   disabled,
+  status,
 }: {
   /** Injected by Form.Item so the label points at the input. */
   id?: string;
@@ -117,6 +118,7 @@ export function MoneyInput({
   autoFocus?: boolean;
   style?: CSSProperties;
   disabled?: boolean;
+  status?: 'error' | 'warning';
 }) {
   const decimals = useDecimals()(currency);
   const [text, setText] = useState<string | null>(value === null || value === undefined ? null : fromMinor(value, decimals));
@@ -141,6 +143,7 @@ export function MoneyInput({
       placeholder={placeholder}
       autoFocus={autoFocus}
       disabled={disabled}
+      status={status}
       suffix={<span className="muted">{currency}</span>}
       onChange={(v) => {
         setText(v);

@@ -65,7 +65,7 @@ export const useCards = () => useQuery({ queryKey: ['cards'], queryFn: () => get
 export const useCategories = () => useQuery({ queryKey: ['categories'], queryFn: () => get<CategoryDto[]>('/categories') });
 export const useTags = () => useQuery({ queryKey: ['tags'], queryFn: () => get<TagDto[]>('/tags') });
 export const useBills = () => useQuery({ queryKey: ['bills'], queryFn: () => get<BillDto[]>('/bills') });
-export const useStatements = () => useQuery({ queryKey: ['statements'], queryFn: () => get<StatementDto[]>('/statements') });
+export const useStatements = (enabled = true) => useQuery({ queryKey: ['statements'], queryFn: () => get<StatementDto[]>('/statements'), enabled });
 export const useReminders = () =>
   useQuery({ queryKey: ['reminders'], queryFn: () => get<ReminderDto[]>('/reminders'), refetchInterval: 5 * 60_000 });
 

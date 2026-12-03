@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { ADMIN, ADMIN_TOTP_SECRET, BASE_URL, totp } from './fixtures.ts';
@@ -114,13 +115,13 @@ test('an API token is created on the Security page and shown once', async () => 
 
 test('upload → draft from the runner → review, bulk edit, rework, book', async () => {
   await page.goto('/import');
-  await expect(page.getByText('Codex 运行器还没有连接过')).toBeVisible();
+  await expect(page.locator('.imp-runner')).toContainText('npm run codex-import');
   await page.locator('.ant-upload input[type=file]').setInputFiles(resolve(import.meta.dirname, 'assets/receipt.png'));
   await expect(page.locator('.imp-thumb')).toHaveCount(1);
   await page.getByPlaceholder(/名称（选填/).fill('E2E 账单');
   await page.getByPlaceholder(/给 Codex 的说明/).fill('都是导入银行的');
   await page.getByRole('button', { name: btn('交给 Codex 识别') }).click();
-  await expect(page.getByText('等待 Codex 运行器领取…')).toBeVisible();
+  await expect(page.getByText('等待 Codex 领取…')).toBeVisible();
 
   // The runner claims the job and answers.
   const claim = await agent('POST', '/claim');
@@ -143,7 +144,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
 
   // The page picks the draft up by itself.
   await expect(page.getByText('读到 3 笔，美团那笔看不出账户。')).toBeVisible({ timeout: 15_000 });
-  const rows = page.locator('.ant-table-tbody .ant-table-row');
+  const rows = page.locator('.imp-row');
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(1)).toContainText('Checking 余额');
   await expect(rows.nth(2)).toContainText('原币');
@@ -159,7 +160,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
   await page.getByRole('button', { name: btn('让 Codex 返工') }).click();
   await modal(page).getByRole('textbox').fill('金额应该是 39.00');
   await modal(page).getByRole('button', { name: btn('发送') }).click();
-  await expect(page.getByText('等待 Codex 运行器领取…')).toBeVisible();
+  await expect(page.getByText('等待 Codex 领取…')).toBeVisible();
   const again = await agent('POST', '/claim');
   expect(again.json).toMatchObject({ attempt: 2, feedback: '金额应该是 39.00' });
   expect(again.json.reworkRowIds).toHaveLength(1);
@@ -174,7 +175,7 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
   await page.getByRole('button', { name: btn('批量修改（1）') }).click();
   await pick(modal(page), '账户', '导入储蓄');
   await modal(page).getByRole('button', { name: btn('应用') }).click();
-  await expect(page.getByText('有未保存的修改')).toBeVisible();
+  await expect(page.locator('.ant-card-head').getByText('未保存')).toBeVisible();
   await rows.nth(1).locator('.ant-checkbox-input').first().uncheck();
   await shot(page, '52-import-edited');
 
@@ -185,4 +186,68 @@ test('upload → draft from the runner → review, bulk edit, rework, book', asy
   await page.goto('/transactions');
   await expect(page.locator('.ant-table-row').filter({ hasText: '星巴克咖啡' }).first()).toContainText('39.00');
   await expect(page.locator('.ant-table-row').filter({ hasText: 'Netflix.com' }).first()).toContainText('$15.49');
+});
+
+test('import and statements live under the 流水 and 账单 entries', async () => {
+  await page.goto('/transactions');
+  await expect(page.locator('.ant-menu-item-selected')).toContainText('流水');
+  await expect(page.getByRole('menuitem', { name: /导入|信用卡还款/ })).toHaveCount(0);
+  await page.getByRole('tab', { name: '导入' }).click();
+  await expect(page).toHaveURL(/\/import$/);
+  await expect(page.locator('.ant-menu-item-selected')).toContainText('流水');
+  await expect(page.getByRole('tab', { name: '导入', selected: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /新建导入/ })).toBeVisible();
+  await shot(page, '53-section-tabs-import');
+  await page.goto('/statements');
+  await expect(page.getByRole('tab', { name: '信用卡还款', selected: true })).toBeVisible();
+  await expect(page.locator('.ant-menu-item-selected')).toContainText('账单');
+  await page.getByRole('tab', { name: '账单' }).click();
+  await expect(page).toHaveURL(/\/bills$/);
+  await expect(page.getByRole('tab', { name: '账单', selected: true })).toBeVisible();
+  await shot(page, '54-section-tabs-bills');
+});
+
+test('a credit card repayment row, reviewed in a narrow window, pays the statement', async () => {
+  const today = new Date().toISOString().slice(0, 10);
+  await api('POST', '/statements', { cardId: ids.card, statementDate: '2026-10-01', dueDate: '2026-10-25', statementAmount: 12000 });
+  const b = await api('POST', '/imports', { title: '还款截图' });
+  await api('POST', `/imports/${b.id}/images`, { mime: 'image/png', data: readFileSync(resolve(import.meta.dirname, 'assets/receipt.png')).toString('base64') });
+  await api('POST', `/imports/${b.id}/submit`, {});
+  const job = (await agent('POST', '/claim')).json;
+  expect(job.id).toBe(b.id);
+  await agent('POST', `/jobs/${b.id}/result`, {
+    attempt: job.attempt,
+    notes: '读到一笔信用卡还款。',
+    rows: [row({ type: 'transfer', date: null, amount: '120.00', currency: 'CNY', toAccountId: ids.credit, counterparty: '招商银行信用卡', confidence: 'medium' })],
+  });
+
+  await page.setViewportSize({ width: 720, height: 900 });
+  await page.goto('/import');
+  await page.locator('.imp-batch').filter({ hasText: '还款截图' }).click();
+  const card = page.locator('.imp-row').first();
+  await expect(card).toBeVisible();
+  // Nothing is cut off: no sideways scrolling, every field is in view.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await card.getByText('还款', { exact: true }).click();
+  await expect(card.getByText('信用卡', { exact: true })).toBeVisible();
+  await expect(card.getByText('账单', { exact: true })).toBeVisible();
+  await expect(card).toContainText('缺 日期、账户');
+  await card.locator('.ant-picker input').fill(today);
+  await card.locator('.ant-picker input').press('Enter');
+  await card.locator('.imp-field').filter({ hasText: '付款账户' }).locator('.ant-select').click();
+  await page.keyboard.type('导入储蓄');
+  await page.locator('.ant-select-dropdown:visible .ant-select-item-option').filter({ hasText: '导入储蓄' }).first().click();
+  await expect(card).not.toContainText('缺');
+  await expect(card.locator('.imp-field').filter({ hasText: '账单' })).toContainText('自动匹配：2026-10-01');
+  await shot(page, '55-import-repay-narrow');
+  await page.getByRole('button', { name: btn('入账 1 行') }).click();
+  await expect(page.getByText('已入账 1 笔')).toBeVisible();
+  const st = (await api<{ statementDate: string; status: string }[]>('GET', '/statements')).find((x) => x.statementDate === '2026-10-01');
+  expect(st?.status).toBe('paid');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/import');
+  await page.locator('.imp-batch').filter({ hasText: 'E2E 账单' }).click();
+  await expect(page.locator('.imp-row')).toHaveCount(3);
+  await shot(page, '56-import-wide');
 });

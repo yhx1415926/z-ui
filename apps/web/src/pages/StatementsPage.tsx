@@ -9,6 +9,7 @@ import { del, patch, post } from '../api/client.ts';
 import { useAction, useStatements } from '../api/hooks.ts';
 import { MoneyInput, MoneyText } from '../components/Money.tsx';
 import { PageTop } from '../layouts/PanelLayout.tsx';
+import { SectionTabs } from '../layouts/sections.tsx';
 import { cardLabel, searchable, useAccountOptions, useCardOptions, useFxConvert, useLookups } from '../lib/format.ts';
 
 /**
@@ -274,7 +275,7 @@ export function StatementsPage() {
   return (
     <>
       <PageTop
-        title={t('nav.statements')}
+        title={<SectionTabs section="bills" />}
         extra={
           <Button type="primary" icon={<PlusOutlined />} disabled={creditCards.length === 0} onClick={() => setEdit({ open: true, editing: null })}>
             {t('statement.add')}

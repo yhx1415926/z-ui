@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AgentJobDto, ImportBatchDto, ImportRow } from '@z-ui/shared';
+import { eq } from 'drizzle-orm';
+import { importBatches, importImages } from '../src/db/schema.ts';
+import { pruneImportImages } from '../src/routes/imports.ts';
 import { client, login, makeUser, setup, type TestEnv } from './helpers.ts';
 
 /** API tokens, and the Codex import flow: upload → claim → draft → edit / rework → commit. */
@@ -186,6 +189,10 @@ describe('Codex imports', () => {
     expect(ok.status).toBe(200);
     expect(ok.json.booked).toBe(2);
     expect(ok.json.batch.status).toBe('done');
+    // Fully booked: the screenshots are deleted, the draft rows stay.
+    expect(ok.json.batch.images).toEqual([]);
+    expect(ok.json.batch.rows).toHaveLength(3);
+    expect((await c.get(`/api/imports/${id}/images/${job.images[0]!.id}`)).status).toBe(404);
     const txs = (await c.get(`/api/transactions?accountId=${f.accountId}`)).json;
     expect(txs.total).toBe(2);
     const acc = (await c.get(`/api/accounts/${f.accountId}`)).json;
@@ -289,5 +296,77 @@ describe('Codex imports', () => {
     expect(ok.status).toBe(200);
     const [tx] = (await c.get(`/api/transactions?accountId=${f.accountId}`)).json.items;
     expect(tx).toMatchObject({ amount: -2000, currency: 'USD', originalAmount: 1000, originalCurrency: 'EUR' });
+  });
+});
+
+describe('import screenshots', () => {
+  it('stay while some rows are unbooked, and go after 30 days untouched', async () => {
+    const c = await signedIn();
+    const f = await fixtures(c);
+    const token = await makeToken(c);
+    const id = await queuedBatch(c);
+    await agent(token, 'POST', '/api/agent/claim');
+    await agent(token, 'POST', `/api/agent/jobs/${id}/result`, { attempt: 1, rows: [row({ accountId: f.accountId }), row({ accountId: null })] });
+    const b = (await c.get(`/api/imports/${id}`)).json as ImportBatchDto;
+    // Book one row of two: still under review, images kept.
+    const partial = await c.post(`/api/imports/${id}/commit`, { rowIds: [b.rows[0]!.id] });
+    expect(partial.json.batch.status).toBe('review');
+    expect(partial.json.batch.images).toHaveLength(1);
+
+    const other = await queuedBatch(c);
+    t.advance(29 * 86_400_000);
+    await t.db.update(importBatches).set({ updatedAt: t.clock.t }).where(eq(importBatches.id, other)); // touched recently
+    t.advance(2 * 86_400_000);
+    await pruneImportImages(t.deps);
+    // (The session expired with the clock; look at the tables directly.)
+    const imgs = async (batchId: string) => (await t.db.select().from(importImages).where(eq(importImages.batchId, batchId))).length;
+    expect(await imgs(id)).toBe(0);
+    expect(await imgs(other)).toBe(1);
+    const [kept] = await t.db.select().from(importBatches).where(eq(importBatches.id, id));
+    expect(kept!.rows).toHaveLength(2);
+  });
+});
+
+describe('credit card repayments', () => {
+  it('a repay row books a transfer into the credit account, linked to its statement', async () => {
+    const c = await signedIn();
+    const f = await fixtures(c);
+    const inst = (await c.get('/api/institutions')).json[0].id as string;
+    const credit = (await c.post('/api/accounts', { institutionId: inst, name: 'Sapphire', type: 'credit', currencies: [{ currency: 'USD' }], openingDate: '2026-01-01' })).json.id as string;
+    const card = (await c.post('/api/cards', { accountId: credit, last4: '4417', funding: 'credit' })).json.id as string;
+    const st = await c.post('/api/statements', { cardId: card, statementDate: '2026-10-05', dueDate: '2026-10-28', statementAmount: 3000 });
+    expect(st.status).toBe(201);
+    await c.post('/api/statements', { cardId: card, statementDate: '2026-11-05', dueDate: '2026-11-28', statementAmount: 9900 });
+
+    const token = await makeToken(c);
+    const id = await queuedBatch(c);
+    await agent(token, 'POST', '/api/agent/claim');
+    // Codex names the paying account and the credit card (by card), plus one aimed at a non-credit account.
+    const res = await agent(token, 'POST', `/api/agent/jobs/${id}/result`, {
+      attempt: 1,
+      rows: [
+        row({ type: 'repay', date: '2026-10-20', amount: '30.00', accountId: f.accountId, cardId: card, categoryId: f.expenseCat, counterparty: 'Chase' }),
+        row({ type: 'repay', date: '2026-10-21', amount: '5.00', accountId: f.accountId, toAccountId: f.savingsId }),
+      ],
+    });
+    expect(res.status).toBe(200);
+    const b = (await c.get(`/api/imports/${id}`)).json as ImportBatchDto;
+    expect(b.rows[0]).toMatchObject({ type: 'repay', accountId: f.accountId, toAccountId: credit, cardId: null, categoryId: null });
+    expect(b.rows[1]!.issues).toContain('@notCredit');
+
+    // Not a credit account: refused, nothing written.
+    const bad = await c.post(`/api/imports/${id}/commit`, {});
+    expect(bad.status).toBe(400);
+    expect(bad.json.details).toEqual([expect.objectContaining({ rowId: b.rows[1]!.id, code: 'NOT_CREDIT' })]);
+
+    const ok = await c.post(`/api/imports/${id}/commit`, { rowIds: [b.rows[0]!.id] });
+    expect(ok.status).toBe(200);
+    // Linked to the October statement (the latest on or before the payment date).
+    const list = (await c.get('/api/statements')).json as { statementDate: string; paidAmount: number; status: string }[];
+    expect(list.find((s) => s.statementDate === '2026-10-05')).toMatchObject({ paidAmount: 3000, status: 'paid' });
+    expect(list.find((s) => s.statementDate === '2026-11-05')).toMatchObject({ paidAmount: 0 });
+    const accs = (await c.get('/api/accounts')).json as { id: string; currencies: { balance: number }[] }[];
+    expect(accs.find((a) => a.id === credit)!.currencies[0]!.balance).toBe(3000);
+    expect(accs.find((a) => a.id === f.accountId)!.currencies[0]!.balance).toBe(97000);
   });
 });

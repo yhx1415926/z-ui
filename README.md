@@ -25,7 +25,7 @@
 
 ### 📷 截图导入（Codex 识图）
 
-把支付宝、微信、银行 App 的账单截图拖进「导入」页（也可以 ⌘V 粘贴），由 Mac 上的 Codex 识别成流水草稿：
+把支付宝、微信、银行 App 的账单截图拖进「流水 → 导入」（也可以 ⌘V 粘贴），由 Mac 上的 Codex 识别成流水草稿：
 
 - 自动对应账户和卡（按卡号后四位、账户名），参考你以前的记账习惯选分类。
 - **入账前一定先核对**：可以逐行修改、多行批量修改，也可以让 Codex 按你的意见返工（只返工选中的行也行）。
@@ -98,7 +98,7 @@ npm run cf:deploy                        # 以后更新也只跑这一条
 
 然后打开 `https://你的域名/setup/<SETUP_TOKEN>` 创建账号，再到「安全」页重新注册 Passkey。
 
-- **挡爬虫**：免费版每天 10 万次请求，建议用 Cloudflare Access 只放行自己的邮箱；用截图导入时，给 `/api/agent/` 加一条 Bypass 规则。
+- **挡爬虫**：免费版每天 10 万次请求，建议用 Cloudflare Access 只放行自己的邮箱。用截图导入时，给 `/api/agent/` 单独建一个 Access 应用，策略选 Service Auth，并把 Service Token 填进 `.env.codex`（不要用 Bypass，否则任何请求都会消耗额度）。
 - **更新前备份**：`npx wrangler d1 export z-ui --remote --output=backup.sql`
 - **搬本地数据**：`npm run d1:export`，再执行 `npx wrangler d1 execute z-ui --remote --file=data/d1-import.sql`（线上密钥必须和本地一致）。
 - **邮件通知**：在 Cloudflare 启用电子邮件路由并验证收件邮箱，去掉 `wrangler.jsonc` 中 `send_email` 的注释后重新部署，再到「邮件通知」页设置。

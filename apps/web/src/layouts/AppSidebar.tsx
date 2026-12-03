@@ -1,8 +1,6 @@
 import {
-  AppstoreOutlined,
   BarChartOutlined,
   BulbOutlined,
-  CloudUploadOutlined,
   CloseOutlined,
   CreditCardOutlined,
   DashboardOutlined,
@@ -26,6 +24,7 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router';
 import { post } from '../api/client.ts';
+import { sectionRoot } from './sections.tsx';
 import { setLanguage } from '../i18n/index.ts';
 import { useTheme } from '../theme/ThemeProvider.tsx';
 
@@ -61,9 +60,7 @@ export function AppSidebar() {
       { key: '/accounts', icon: <WalletOutlined />, label: t('nav.accounts') },
       { key: '/cards', icon: <CreditCardOutlined />, label: t('nav.cards') },
       { key: '/transactions', icon: <SwapOutlined />, label: t('nav.transactions') },
-      { key: '/import', icon: <CloudUploadOutlined />, label: t('nav.import') },
       { key: '/bills', icon: <ScheduleOutlined />, label: t('nav.bills') },
-      { key: '/statements', icon: <AppstoreOutlined />, label: t('nav.statements') },
       { key: '/invest', icon: <FundOutlined />, label: t('nav.invest') },
       { key: '/stats', icon: <BarChartOutlined />, label: t('nav.stats') },
       { key: '/fx', icon: <GlobalOutlined />, label: t('nav.fx') },
@@ -80,7 +77,7 @@ export function AppSidebar() {
     [t],
   );
 
-  const selected = '/' + (location.pathname.split('/')[1] ?? '');
+  const selected = sectionRoot('/' + (location.pathname.split('/')[1] ?? ''));
   const onClick: MenuProps['onClick'] = async ({ key }) => {
     setDrawer(false);
     if (key === 'logout') {

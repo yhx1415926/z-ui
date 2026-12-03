@@ -9,8 +9,11 @@ import { currencyCodeSchema, idSchema, isoDateSchema, positiveMinorSchema, type 
 
 export const IMPORT_STATUSES = ['draft', 'queued', 'working', 'review', 'failed', 'done'] as const;
 export type ImportStatus = (typeof IMPORT_STATUSES)[number];
-export const IMPORT_ROW_TYPES = ['expense', 'income', 'transfer'] as const;
+/** `repay` = a credit card repayment: a transfer into a credit account, linked to its statement. */
+export const IMPORT_ROW_TYPES = ['expense', 'income', 'transfer', 'repay'] as const;
 export type ImportRowType = (typeof IMPORT_ROW_TYPES)[number];
+/** Types that move money between two of the user's accounts. */
+export const isMoveType = (t: ImportRowType): t is 'transfer' | 'repay' => t === 'transfer' || t === 'repay';
 export const CONFIDENCE_LEVELS = ['high', 'medium', 'low'] as const;
 
 export const IMPORT_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'] as const;
@@ -40,11 +43,13 @@ export const importRowSchema = z.object({
   originalCurrency: nul(currencyCodeSchema),
   accountId: nul(idSchema),
   cardId: nul(idSchema),
-  /** Transfers: the destination. */
+  /** Transfers: the destination. Repayments: the credit account being paid off. */
   toAccountId: nul(idSchema),
   toAmount: nul(positiveMinorSchema),
   toCurrency: nul(currencyCodeSchema),
   categoryId: nul(idSchema),
+  /** Repayments: the statement it pays (null = the card's latest statement on or before the date). */
+  statementId: nul(idSchema),
   tagIds: z.array(idSchema).max(20).default([]),
   counterparty: nul(z.string().trim().max(128)),
   note: nul(z.string().trim().max(2000)),
@@ -255,8 +260,8 @@ export function importRowProblems(r: ImportRow): string[] {
   const out: string[] = [];
   if (!r.occurredAt) out.push('date');
   if (!r.accountId) out.push('account');
-  if (r.type === 'transfer') {
-    if (!r.toAccountId) out.push('toAccount');
+  if (isMoveType(r.type)) {
+    if (!r.toAccountId) out.push(r.type === 'repay' ? 'creditAccount' : 'toAccount');
     if (!r.amount) out.push('amount');
   } else if (!r.amount && !(r.originalAmount && r.originalCurrency)) out.push('amount');
   return out;
@@ -271,7 +276,7 @@ export function importRowToInput(r: ImportRow): TransactionInput | null {
     counterparty: r.counterparty,
     tagIds: r.tagIds,
   };
-  if (r.type === 'transfer') {
+  if (isMoveType(r.type)) {
     return {
       ...common,
       type: 'transfer',
@@ -281,7 +286,7 @@ export function importRowToInput(r: ImportRow): TransactionInput | null {
       toCurrency: r.toCurrency,
       amount: r.amount!,
       toAmount: r.toAmount,
-      categoryId: r.categoryId,
+      categoryId: r.type === 'repay' ? null : r.categoryId,
     };
   }
   return {

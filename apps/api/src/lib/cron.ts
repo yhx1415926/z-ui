@@ -5,14 +5,16 @@ import { runAutopay } from './autopay.ts';
 import { runBatch } from './ledger.ts';
 import { fetchQuotes, FetchBudget } from './markets.ts';
 import { runNotifications } from './notify.ts';
+import { pruneImportImages } from '../routes/imports.ts';
 import { alertTriggerOps, storeQuoteOps } from './prices.ts';
+
 
 /**
  * Scheduled jobs (Cloudflare Cron Triggers, see wrangler.jsonc; a timer in node.ts locally).
  * Each run is one Worker invocation with the same limits as a request (≤ 50 subrequests).
  */
 
-/** Every day 01:00 UTC (09:00 in China): automatic repayments, then the notification mails. */
+/** Every day 01:00 UTC (09:00 in China): old import screenshots, automatic repayments, then the notification mails. */
 export const DAILY_CRON = '0 1 * * *';
 /** Every 30 minutes while US markets are open (UTC, covers both EST and EDT), weekdays. */
 export const PRICE_CRON = '*/30 13-21 * * 1-5';
@@ -22,6 +24,7 @@ const MAX_ALERT_SYMBOLS = 25;
 const ALERT_FETCHES = 30;
 
 export async function runDaily(deps: Deps) {
+  await pruneImportImages(deps);
   const list = await deps.db.select({ id: users.id }).from(users).where(eq(users.status, 'active'));
   for (const u of list) {
     await runAutopay(deps, u.id);
